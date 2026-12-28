@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Attention · 对话分叉",
+    "description": "用 /attention 查看已完成轮次，用 /attention fork 2 从第 2 轮另开会话。可配合本地 Attention 看板。"
+  }
+}

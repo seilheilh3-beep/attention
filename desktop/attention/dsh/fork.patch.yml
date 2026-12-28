@@ -1,0 +1,22 @@
+# One CLI process per operation. Only the session store belongs to the user.
+- id: session-persistence-jsonl
+  config:
+    root: !!js process.env.ATTENTION_DSH_SESSIONS
+- id: hmr
+  disabled: true
+- id: sdk-jsonrpc-server
+  disabled: true
+- id: schedule
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: typert-loader
+  config:
+    packages:
+      - '@deepseek-ai/dsh-file-reference'
+      - '@deepseek-ai/dsh-api-session-controller'
+- insert:
+    - id: session-controller
+      name: '@deepseek-ai/dsh-api-session-controller'
+    - id: attention-bridge
+      name: ./bridge.mjs

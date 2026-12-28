@@ -1,0 +1,19 @@
+{
+  "project": "会话示例",
+  "agent": "Chat",
+  "thread": "2026-demo",
+  "messages": [
+    {
+      "role": "user",
+      "content": "帮我梳理报告结构"
+    },
+    {
+      "role": "assistant",
+      "content": "先写问题、证据和建议三个部分。"
+    },
+    {
+      "role": "user",
+      "content": "第二部分缺了什么？"
+    }
+  ]
+}

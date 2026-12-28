@@ -1,0 +1,16 @@
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"how","title":"Skill 研究","status":"paused","parents":[],"quote":"如何判断一个 Skill 是否适合自己的任务？","summary":"已整理 5 个研究专题和一份公开评分表。","next":"暂时搁置，后续可用同一任务做对照测试。","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"idea","title":"Attention","status":"active","parents":[],"quote":"切换项目后怎样迅速找回进度？","summary":"沿着这段对话，把想法、执行结果和未完成事项放在同一张图上。","next":"用自己的项目试一次，看看能否快速接上上次的工作。","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"cases","title":"PPT 项目演化","status":"done","parents":["how"],"quote":"对比不同版本的演示文稿工具。","summary":"整理了 PPT 工具如何随版本演化。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"people","title":"工程经验","status":"done","parents":["how"],"quote":"工程经验可以固化成哪些操作步骤？","summary":"整理了如何将工程判断写进工作流程。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"creator","title":"比较 Skill 创建器","status":"done","parents":["cases","people"],"quote":"比较工具创建流程。","summary":"已对比四种创建器。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"eval","title":"效果评测","status":"paused","parents":["creator"],"quote":"设计可复现的评测。","summary":"收集了公开评测。","next":"仍缺同任务、不同模型的对照结果。","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"score","title":"整理评分表","status":"done","parents":["eval"],"quote":"评分表需要哪些维度？","summary":"已整理公开评分数据。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"internal","title":"能力内化","status":"review","parents":["eval"],"quote":"移除提示后还能保持效果吗？","summary":"整理了不同假设，尚未通过实验验证。","next":"比较移除 Skill 前后的表现。","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"overload","title":"回复太长","status":"done","parents":["idea"],"quote":"先给结论，细节按需查看。","summary":"研究了 Caveman 的回复压缩方式。","next":"","url":"https://github.com/JuliusBrussee/caveman"}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"need","title":"主线难追踪","status":"done","parents":["idea"],"quote":"区分已完成和未完成的事项。","summary":"尝试按目标整理多轮对话。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"draft","title":"试写 Skill","status":"done","parents":["overload"],"quote":"先试写一个最小版本。","summary":"已写出 Attention 的第一份 Skill。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"test","title":"试用 Open Loops","status":"done","parents":["need"],"quote":"体验一种任务看板。","summary":"用演示数据体验任务看板。","next":"","url":"https://github.com/timbenniks/open-loops"}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"map","title":"转向脉络图","status":"done","parents":["draft","test"],"quote":"用连线表示想法的演变。","summary":"将看板调整为沿着想法发展的有向图。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"layers","title":"分层展开","status":"done","parents":["map"],"quote":"按层级展开分支。","summary":"可将主线和分支折叠。","next":"","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"jump","title":"跨项目跳转","status":"active","parents":["map"],"quote":"在项目之间切换，追溯原始资料。","summary":"可切换项目，提供来源链接的节点可以跳到原网页。","next":"按具体智能体提供的会话地址接入。","url":""}
+{"project":"Harness 研究 · 示例","agent":"示例记录","id":"roots","title":"多个独立起点","status":"done","parents":["layers","jump"],"quote":"允许不同项目各自拥有起点。","summary":"多根节点可以单独合并、拆分和调整关系。","next":"","url":""}

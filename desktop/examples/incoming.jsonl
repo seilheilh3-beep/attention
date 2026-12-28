@@ -1,0 +1,2 @@
+{"project":"协作示例","agent":"Researcher","id":"find","title":"整理资料","status":"done","summary":"整理了两个方向的资料。"}
+{"project":"协作示例","agent":"Writer","id":"draft","title":"撰写初稿","status":"active","next":"补充引用。","parents":[{"agent":"Researcher","id":"find"}]}

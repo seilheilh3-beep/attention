@@ -1,0 +1,57 @@
+name: Package Attention
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Install desktop dependencies
+        run: python -m pip install --only-binary=:all: -r desktop/requirements.txt pyinstaller==6.16.0
+      - name: Test the board
+        working-directory: desktop
+        run: python -B -m unittest discover -s tests -q
+      - name: Build and launch the extracted Windows application
+        run: python desktop/build_windows.py
+      - name: Package the standalone DSH plugin
+        run: python dsh-attention/package.py
+      - name: Publish verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $files = @(Get-Item -LiteralPath desktop/dist/Attention-Windows-x64.zip)
+          $files += @(Get-ChildItem -Path dsh-attention/dist/dsh-attention-*.zip -File)
+          if ($files.Count -ne 2) { throw 'Missing release archive' }
+          $files | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          $assets = $files.FullName
+          $notes = @"
+          **Windows x64 看板**　下载 Attention-Windows-x64.zip，完整解压后双击 Attention.exe。无需安装 Python。
+
+          **独立 DSH 插件**　解压 dsh-attention 压缩包，在 DSH 插件页添加解压目录。输入 /attention 查看可分叉轮次。
+
+          [使用说明和对应源码](https://github.com/$env:GITHUB_REPOSITORY/tree/$tag) · 看板使用 GPLv3，独立插件使用 MIT。
+          "@
+          gh release create $tag @assets SHA256SUMS.txt --verify-tag --title "Attention $tag" --notes $notes

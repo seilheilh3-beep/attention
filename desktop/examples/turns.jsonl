@@ -1,0 +1,3 @@
+{"project":"提案","agent":"A","thread":"plan","turn":"1","summary":"确定要解决的问题"}
+{"project":"提案","agent":"A","thread":"plan","turn":"2","parents":["1"],"summary":"列出两条可选方案"}
+{"project":"提案","agent":"B","thread":"review","turn":"1","parents":[{"agent":"A","thread":"plan","turn":"1"}],"summary":"回到最初的问题，补充验收标准"}

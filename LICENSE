@@ -1,0 +1,10 @@
+Attention uses two licenses.
+
+The desktop application, its Python core, and repository-level build files
+are licensed under the GNU General Public License version 3 only.
+See desktop/LICENSE for the complete terms.
+
+The standalone plugin in dsh-attention/ is licensed under the MIT License.
+See dsh-attention/LICENSE for the complete terms.
+
+Third-party components remain under their respective licenses.
