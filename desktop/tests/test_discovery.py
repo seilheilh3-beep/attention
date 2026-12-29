@@ -200,8 +200,11 @@ class ProjectDiscovery(unittest.TestCase):
 
     def test_paginated_fork_and_independent_replies_even_when_merged(self):
         enable(self.store, "A", self.folder, today=True)
-        parent, p = self.log(content=history("a", "b", "c"))
+        # Force the fork to sort first, as can also happen on a clock tie.
+        now = datetime.now(timezone.utc)
+        parent, p = self.log(when=now + timedelta(microseconds=1), content=history("a", "b", "c"))
         child, q = self.log(
+            when=now,
             content=history("d"),
             forked_from_id=parent[2],
             forked_from_ordinal_exclusive=7,

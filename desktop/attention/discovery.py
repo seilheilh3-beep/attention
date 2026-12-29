@@ -86,6 +86,20 @@ def created(info, path):
         return getattr(stat, "st_birthtime", stat.st_ctime)
 
 
+def _parent_first(found, parents):
+    """Keep chronological order except where a fork needs its parent first."""
+    rows = sorted(found)
+    pending = {(row[1], row[2]): row for row in reversed(rows)}
+    for _, project, thread, _ in rows:
+        chain = []
+        key = (project, thread)
+        while key in pending:
+            # Pop before following the link so malformed cycles terminate.
+            chain.append(pending.pop(key))
+            key = (project, parents.get(key))
+        yield from reversed(chain)
+
+
 class Discovery:
     """The background poller keeps a filename cache. No index of other chats on disk."""
 
@@ -109,6 +123,7 @@ class Discovery:
         first_day = (first.date() - timedelta(days=1)).isoformat()
         sessions = root(CODEX).resolve()
         found = []
+        parents = {}
         for tid, path in log_ids():
             if path in self.checked:
                 continue
@@ -134,6 +149,9 @@ class Discovery:
                         start = created(info, path)
                         if start >= since:
                             found.append((start, name, tid, path))
+                            parent = info.get("forked_from_id")
+                            if isinstance(parent, str) and parent:
+                                parents[name, tid] = parent
                             continue
                 self.checked.add(path)
             except (OSError, ValueError, AttributeError, TypeError, OverflowError, RuntimeError):
@@ -147,7 +165,7 @@ class Discovery:
                 current = watches(store)
                 if any(current.get(name) != binding for name, binding in scope.items()):
                     return []
-                for _, name, tid, path in sorted(found):
+                for _, name, tid, path in _parent_first(found, parents):
                     result = store.conn.execute(
                         "INSERT OR IGNORE INTO sources(project,agent,thread,path) "
                         "SELECT ?,?,?,? WHERE NOT EXISTS "
