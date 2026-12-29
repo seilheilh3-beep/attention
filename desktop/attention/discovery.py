@@ -7,6 +7,37 @@ from .handoff import desktop_metadata, directory, log_ids
 from .native import CODEX, root
 
 
+def _short_path(folder):
+    """Query only a user-selected directory, never a path taken from a log."""
+    if os.name != "nt" or folder.drive.startswith("\\\\"):
+        return None
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(folder), buffer, len(buffer))
+    return Path(buffer.value) if 0 < size < len(buffer) else None
+
+
+def _workspace_match(folders, path, aliases):
+    if path in folders:
+        return folders[path]
+    if "~" not in str(path):
+        return None
+    # Windows TEMP can mix 8.3 and long components, e.g. RUNNER~1\...\My Project.
+    for folder, owner in folders.items():
+        if folder.anchor != path.anchor or len(folder.parts) != len(path.parts):
+            continue
+        if folder not in aliases:
+            aliases[folder] = _short_path(folder)
+        short = aliases[folder]
+        if short and len(short.parts) == len(path.parts) and all(
+            os.path.normcase(part) in (os.path.normcase(long), os.path.normcase(alias))
+            for part, long, alias in zip(path.parts, folder.parts, short.parts)
+        ):
+            return owner
+    return None
+
+
 def watches(store):
     return {
         project: (Path(folder), since)
@@ -72,6 +103,7 @@ class Discovery:
         if not scope:
             return []
         folders = {p: (name, since) for name, (p, since) in scope.items()}
+        aliases = {}
         # A UTC filename may be dated a day before the local cutoff.
         first = datetime.fromtimestamp(min(s for _, s in scope.values()))
         first_day = (first.date() - timedelta(days=1)).isoformat()
@@ -96,7 +128,7 @@ class Discovery:
                     raw = os.path.normpath(cwd)
                     if os.name == "nt" and raw.startswith("\\\\?\\"):
                         raw = "\\\\" + raw[8:] if raw.startswith("\\\\?\\UNC\\") else raw[4:]
-                    match = folders.get(Path(raw))
+                    match = _workspace_match(folders, Path(raw), aliases)
                     if match:
                         name, since = match
                         start = created(info, path)

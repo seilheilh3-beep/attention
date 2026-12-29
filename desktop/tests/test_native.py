@@ -220,7 +220,7 @@ class Native(unittest.TestCase):
         )
         self.src.unlink()
         self.assertEqual(sync(self.store, key), 1)
-        self.assertEqual(sources(self.store)[key], compressed)
+        self.assertEqual(sources(self.store)[key], compressed.resolve())
         compressed.write_bytes(
             encode([dict(type="session_meta", payload=dict(id="other"))] + codex("3"))
         )

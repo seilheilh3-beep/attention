@@ -98,6 +98,21 @@ class ProjectDiscovery(unittest.TestCase):
         self.assertEqual(sync_all(self.store), ({}, []))
         self.assertEqual(revision, self.store.projects())
 
+    def test_mixed_windows_short_and_long_directory_names(self):
+        long_path = self.home / "long username" / "Test project"
+        long_path.mkdir(parents=True)
+        folder = long_path.resolve()
+        short_path = folder.parent.parent / "LONGUS~1" / "TESTPR~1"
+        mixed = short_path.parent / folder.name
+        key, _ = self.log(mixed)
+        self.log(mixed / "extra")
+        self.log(short_path.parent / "Other project")
+        enable(self.store, "A", folder, today=True)
+        with patch("attention.discovery._short_path", return_value=short_path) as lookup:
+            self.assertEqual(sync_all(self.store), ({key: 1}, []))
+            lookup.assert_called_once_with(folder)
+        self.assertEqual(list(sources(self.store)), [key])
+
     def test_project_only_sync_and_midnight_cutoff(self):
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
         key, path = self.log(when=today)
