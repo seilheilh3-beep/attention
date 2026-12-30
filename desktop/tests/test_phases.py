@@ -70,6 +70,14 @@ class Phases(TestCase):
         self.assertIn("笔记", stages[0].title)
         self.assertIn("轨道", stages[1].title)
 
+    def test_label_keeps_original_edge_visible(self):
+        self.log(12)
+        pair = tuple(self.ids[2:4])
+        self.b.set_edge_label(pair, "转向新问题")
+        stages = phases(self.b, self.b.graph())
+        self.assertFalse(set(pair).intersection(k for p in stages.values() for k in p.members))
+        self.assertEqual(self.b.relation(*pair), "next")
+
     def test_protect_marks_branches_and_manual_connections(self):
         self.log(60)
         b, k = self.b, self.ids

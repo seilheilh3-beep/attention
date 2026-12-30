@@ -52,6 +52,25 @@ class NoteTests(unittest.TestCase):
         self.app.processEvents()
         return w
 
+    def test_selected_formula_stays_latex_in_note(self):
+        quote = excerpt_source(turn(1), "![img](file:///no)\n$$\na_i + b_i\n$$\n$![img](x)$")
+        self.assertNotIn("![", quote)
+        self.assertIn("> $$\n> a_i + b_i\n> $$", quote)
+        w = self.window()
+        w.note_dir = str(self.folder)
+        w.select("Codex:1")
+        answer = w.note_fields["Codex:1"][1]
+        source = r"$\frac{a_i}{b_i}$"
+        answer.display("结果 " + source, markdown=True)
+        answer.setTextCursor(answer.document().find("\ufffc"))
+        editor = w.new_note("Codex:1")
+        self.assertEqual(editor.kind, "sample")
+        self.assertIn(source, editor.source)
+        self.assertTrue(editor.save())
+        text = editor.path.read_text(encoding="utf8")
+        self.assertIn(source, text)
+        self.assertNotIn("\ufffc", text)
+
     def test_non_destructive_local_markdown(self):
         rec = turn(1, answer="不能把完整回答一起保存")
         rec.update(title='../CON?:\\*"< bad | >', quote="![图](file:///not-embedded)\n#标题")

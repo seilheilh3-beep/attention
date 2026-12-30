@@ -1,4 +1,5 @@
 // DSH owns the current session, its workspace and all persistence.
+import { mountNavigation } from './navigation.js'
 export const name = 'attention-conversation'
 export const inject = ['commands', 'sessionController', 'sessionQuery', 'sessions']
 
@@ -18,6 +19,7 @@ async function completedTurns(ctx, id) {
 }
 
 export function apply(ctx) {
+  ctx.inject(['webServer'], mountNavigation)
   const busy = new Set()
   ctx.commands.register({
     name: 'attention',

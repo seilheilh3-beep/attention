@@ -10,12 +10,23 @@ def _text(value, name):
     return value.strip()
 
 
+def agent_name(value):
+    agent = _text(value, "agent")
+    if ":" in agent:
+        raise ValueError("agent 名不能包含半角冒号")
+    return agent
+
+
+def node_key(agent, node_id):
+    """Project-local key. IDs from different agents can coincide."""
+    return agent_name(agent) + ":" + _text(node_id, "id")
+
+
 def _ref(data):
     if not isinstance(data, dict):
         raise ValueError("需要轮次对象")
-    agent, thread, turn = (_text(data.get(k), k) for k in ("agent", "thread", "turn"))
-    if ":" in agent:
-        raise ValueError("agent 名不能包含半角冒号")
+    agent = agent_name(data.get("agent"))
+    thread, turn = (_text(data.get(k), k) for k in ("thread", "turn"))
     # Only escape the suffix. The last # always separates thread from turn.
     suffix = turn.replace("%", "%25").replace("#", "%23")
     return agent, thread, turn, thread + "#" + suffix
@@ -101,10 +112,8 @@ def summarize(answer, question=""):
 
 def ask(worker, project, agent, question, *, source=None, parents=None, context=()):
     """Send through a host callback. Keep the answer separate from the index."""
-    project, agent = _text(project, "project"), _text(agent, "agent")
+    project, agent = _text(project, "project"), agent_name(agent)
     question = _text(question, "question")
-    if ":" in agent:
-        raise ValueError("agent 名不能包含半角冒号")
     if source is not None and (
         _ref(source)[0] != agent or source.get("project", project) != project
     ):
@@ -152,12 +161,12 @@ def outline(events):
         if project is not None and project != item["project"]:
             raise ValueError("每次只投影一个项目")
         project = item["project"]
-        uid = item["agent"] + ":" + item["id"]
+        uid = node_key(item["agent"], item["id"])
         source = {k: item[k] for k in ("agent", "thread", "turn", "url") if k in item}
         nodes[uid] = dict(summary=item["summary"], source=source)
         if item.get("review"):
             nodes[uid].update(review=item["review"], title=item["title"])
-        incoming[uid] = [p["agent"] + ":" + p["id"] for p in item["parents"]]
+        incoming[uid] = [node_key(p["agent"], p["id"]) for p in item["parents"]]
     edges = [[src, dest] for dest, refs in incoming.items() for src in refs]
     missing = [src for src, _ in edges if src not in nodes]
     if missing:

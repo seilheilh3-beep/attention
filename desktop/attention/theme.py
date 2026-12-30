@@ -49,6 +49,7 @@ class Theme:
         QLabel {{background:transparent;}}
         QLabel#brand {{font-family:'Segoe UI';font-size:22px;font-weight:700;}}
         QLabel#heading {{font-size:17px;font-weight:bold;}}
+        QLabel#topic {{font-size:16px;font-weight:bold;color:{self.accent};}}
         QLabel#title {{font-size:25px;font-weight:bold;}}
         QLabel#small {{font-size:12px;color:{self.quiet};}}
         QLabel#sub {{font-size:13px;color:{self.quiet};}}
@@ -60,6 +61,9 @@ class Theme:
             border-radius:8px;background:{self.surface};min-height:19px;
         }}
         QPushButton {{background:transparent;font-size:13px;}}
+        QPushButton#visit {{padding:0;background:{mix(self.sky,self.ink,.045)};
+            border:1px solid {self.edge};border-radius:15px;}}
+        QPushButton#visit:hover {{background:{self.hover};border-color:{self.stroke};}}
         QPushButton#flat,QPushButton#icon,QComboBox#projects {{
             background:transparent;border:1px solid transparent;padding:6px 9px;
         }}

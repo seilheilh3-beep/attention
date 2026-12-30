@@ -4,11 +4,26 @@
 
 ## 架构总览
 
-**Attention 是本地 Python 应用。** 一轮完成的问答对应一个有出处的节点。桌面端把节点和可编辑的关系保存在 SQLite，用 PyQt5 展示。已有自己界面的宿主可以单独使用 [attention_core.py](attention_core.py)。
+**Attention 的内核只处理轮次和脉络。** 一轮完成的问答对应一个有出处的节点。桌面端把节点和可编辑的关系保存在 SQLite，用 PyQt5 展示。已有自己界面的宿主可以单独使用 [attention_core.py](attention_core.py)。
+
+### 新增 Agent 时的依赖方向
+
+| 要做的事 | 代码归属 | 约束 |
+| --- | --- | --- |
+| 标识轮次、生成索引、引用上游 | [单文件核心](attention_core.py) | 只依赖 Python 标准库，不读取宿主目录，不导入桌面包或 Agent SDK |
+| 跨 Agent 交接 | [独立交接模块](attention_context.py) · [预览](attention/context_ui.py) | 模块只按指定路径组装文本，原文和打开应用的权限由宿主提供 |
+| 解析日志或导出文件 | [本机日志](attention/native.py) 或 [数据导入](attention/adapters.py) | 适配器把各自格式转换成通用记录。新来源可只实现读取 |
+| 合并、拆分、折叠、回顾 | [看板模型](attention/model.py) 和桌面视图 | 图上操作不写回原始会话，跨 Agent 连线不代表上下文继承 |
+| 打开原会话、发送、原生分叉 | 对应宿主的集成代码 | 每项能力单独接入。只读来源仍能查看原文，不借用其他 Agent 的跳转或分叉 |
+
+DSH 侧栏和插件接口属于 DSH 客户端。其他宿主可以复用同一份轮次数据与标识规则。修改公共规则时，先跑[跨 Agent 核心测试](tests/test_core.py)和[第三方日志接入测试](tests/test_native.py)。
 
 ```mermaid
 flowchart TD
-    logs["Codex / DeepSeek Harness 本地日志"] --> sync["发现与增量读取 · discovery / follow / native"]
+    host["桌面进程与托盘 · DesktopHost"] --> service["会话服务 · WorkService"]
+    service --> sync["发现与增量读取 · discovery / follow / native"]
+    logs["Codex / DeepSeek Harness 本地日志"] --> sync
+    service -->|只读状态快照| view
     sync --> core["轮次转节点 · attention_core"]
     core --> adapters["校验节点 · adapters"]
     imports["JSON / JSONL / Python"] --> adapters
@@ -60,7 +75,28 @@ flowchart TD
 1. **发现。** [Discovery.scan](attention/discovery.py) 枚举日志文件名，检查候选文件首条元数据。按桌面用户会话、规范化后的工作目录完全匹配、创建时间不早于起始时间及排除名单筛选。手动接入由用户选文件，不受发现窗口限制。发现列表与已跟踪列表分开维护。
 2. **读取。** [native.py](attention/native.py) 支持 `CODEX_HOME/sessions`（默认 `~/.codex/sessions`）里的 rollout JSONL 和 `DSH_HOME/sessions`（默认 `~/.dsh/sessions`）里的 DeepSeek Harness v4 日志。按文件头识别格式，压缩流使用 `zstandard`。只产出有用户提问、成功结束且有文字回答的轮次，排除工具输出和过程消息。
 3. **入库。** [follow.sync](attention/follow.py) 检查路径、文件大小和修改时间。普通日志从已提交的字节位置续读，压缩或替换后的日志从头回放并核对上一轮 ID。文件尾尚未写完时等待，不把半轮当作完成。找不到原检查点时报告错误，保留已有图。
-4. **刷新。** [主窗](attention/window.py) 约每 1.5 秒检查一次。[Poll](attention/session_ui.py) 在后台用独立连接同步，主窗按项目修订号刷新。提问先表现为待回复，完整新问答才产生节点。首次手动接入历史通常不标未读，补接旧快照时只标记新增轮次。
+4. **刷新。** [WorkService](attention/service.py) 在独立的 Python 线程里用自己的 SQLite 连接同步。桌面窗口只刷新状态快照和已提交的项目修订。首次手动接入历史通常不标未读，补接旧快照时只标记新增轮次。
+
+### 不打开窗口也能同步
+
+已有界面可以直接调用服务。单次同步用 `sync()`，持续同步用 `start()`。持续同步需要文件数据库。持有数据库的线程负责接入、停止跟踪和已读操作。后台线程发布只读快照，查看快照不会把问答标为已读。
+
+```python
+from attention import Store
+from attention.service import WorkService
+
+store = Store("my-board.sqlite3")
+service = WorkService(store)
+try:
+    report = service.sync()
+    state = service.snapshot()
+    print(state.live, len(service.inbox()), report.errors)
+finally:
+    service.shutdown()
+    store.close()
+```
+
+[桌面宿主](attention/desktop_host.py) 管理窗口、托盘和同一数据库的重复启动。关窗只停界面刷新，选择托盘退出后等待当前同步完成。程序不安装系统服务。测试见 [test_service.py](tests/test_service.py)。
 
 排查顺序是 `codex_watches / codex_excluded → sources → completed() → source_turns → Board → 当前视图`。已入库但看不见时检查分段、折叠、项目和未读状态，先别重复导入。
 
@@ -70,9 +106,12 @@ flowchart TD
 | --- | --- | --- |
 | `source_turns` 中的原始前驱和日志序号 | 日志同步 | 保留，可定位真实上一轮 |
 | `Board.edges`、`cuts`、`merges`、`folded` | 导入初始关系，用户编辑 | 跟随看板快照撤销或重做 |
+| `Board.edge_labels` | 按原始起点和终点保存可选说明 | 断开时保留供接回，改接前检查冲突 |
 | `Graph` 的可见节点、合并连线、返回边和层次 | 每次从 Board 计算 | 随视图重建 |
 
 [Board.relation](attention/model.py) 用原始前驱核对每条边。同一会话且前驱吻合为 `next`，跨会话且前驱吻合为 `fork`，其他为 `idea`。合并只组合显示，拆开按逆序恢复，各成员继续保留自己的来源。多种关系可以并排，形成环的边单独绘制。
+
+[连线说明](attention/model.py) 不参与关系推断。合并时通过 `Graph.edge_pairs` 找到原始边，逐条编辑。快照仅在有说明时增加 `edge_labels`，每项为 `[起点, 终点, 说明]`。新版可读旧快照，写入说明后请避免再用旧版打开同一个数据库。[导入和导出](attention/store.py) 用节点的 `parents[].label` 交换说明，只在新建节点时接收，后续同步保留手动修改。
 
 [原生分叉匹配](attention/follow.py) 只考虑当前看板已跟踪的父会话，核对 `forked_from_id` 与继承边界。日志的排他序号是事件位置，不能当作轮次计数。分页日志找边界前最后一轮完整问答，旧日志按共同轮次 ID 跳过已继承部分。无法定位时保留独立起点，不靠标题或时间猜测。
 
@@ -105,9 +144,16 @@ Remove-Item Env:ATTENTION_TEST_DSH
 ## 打开和定位
 
 - [handoff.py](attention/handoff.py) 生成 `codex://threads/new` 链接。工作区按本次指定、自动发现绑定、项目设置、已有来源唯一目录的顺序确定。临时接入不参与后续默认目录推断。非自动接入时，`Launch` 记录打开前的 ID 集合，给出同目录新增候选，用户确认后跟踪。打开成功只表示系统接受了链接。
-- [window.py](attention/window.py) 用 `codex://threads/<thread>` 请求回到会话。DeepSeek Harness 当前使用 `dsh://open`。双击合并节点先选实际成员。小窗按 `agent + thread + turn` 读原文，能定位轮次，原生窗口的滚动位置由宿主决定。
+- [window.py](attention/window.py) 用 `codex://threads/<thread>` 请求回到会话。双击合并节点先选实际成员。小窗按 `agent + thread + turn` 读原文，能定位轮次，原生窗口的滚动位置由宿主决定。
+- **DSH 定位**。仅用 `dsh://open` 只能唤起应用。[Navigation](attention/dsh/__init__.py) 先核对本机日志目录和会话头，在 DSH_HOME 下原子写入 `attention-open.json`，只含会话 ID、随机请求编号和 20 秒有效期。DSH 插件 0.2 通过宿主已有的认证路由将请求交给本机桌面客户端。客户端调用 `uiWorkspace.openSession` 后回传编号，宿主写入 `attention-open.ack`。小窗仅接受匹配的回执，确认、超时或关闭后清理本次文件。回执表示调用已返回，不保证原生窗口的滚动位置。
 - [session_ui.py](attention/session_ui.py) 中 `returnRequested` 请求回大窗，`dismissed` 只结束小窗。原文不可用时保留摘录。
 - [主窗](attention/window.py) 每次刷新都检查 [Store.unread_projects()](attention/store.py)，因为标为已读不会改变项目修订号。按项目修订号和未读集合缓存标题，忽略已撤销的节点。大窗按「项目、节点」汇总所有图，小窗将当前会话与其他会话分开。收到跨图回复只提示，点击后才切图并定位原节点。
+
+### 离线公式渲染
+
+[TurnText](attention/session_ui.py) 在 Qt Markdown 解析前用[公式模块](attention/formulas.py)保护数学片段，再由本地 MathJax 3.2.2 转换为 SVG，Qt 将图像放回文档。脚本只从安装包加载，公式以字符串参数传入。渲染器不加载远程资源或 TeX 扩展，原始公式保存在图像的替代文本中。展示层的替换不写回会话和脉络。
+
+单条文本尝试渲染前 128 个片段，单式上限为 4096 个字符。异常、超限和不支持的命令回退为原文。更新引擎时按 [build_math.cjs](build_math.cjs) 首行说明安装构建工具，然后运行 `node build_math.cjs`。日常使用无需 Node.js。[MathJax 许可](attention/mathjax/LICENSE) · [显示和复制测试](tests/test_formulas.py)
 
 ## 本地数据
 
@@ -123,6 +169,12 @@ Remove-Item Env:ATTENTION_TEST_DSH
 | 知识库根目录 | [notes.py](attention/notes.py) 在 `memory/`、`sample/` 或 `dialog/` 写独立 Markdown。目录和写入时机见[笔记操作](README.md#一键新增笔记) |
 
 原生日志同步保存摘录和标识。导入记录可能含完整 `answer`，主动保存「完整对话」也会落盘全文。JSON 导出只有节点和当前上游关系，不包含跟踪配置、原始顺序索引、折叠、分组或撤销记录。
+
+## 桌面端交接流程
+
+[预览窗口](attention/context_ui.py) 从具体成员的原始边回溯。摘要使用保存的摘录。原文模式按需调用 [ReadTurns](attention/session_ui.py)，只取所选节点的提问和回答。各范围的编辑内容仅保留在当前窗口。Codex 系统链接超过 1800 个编码字符时改为复制，阈值是本应用的保守选择。
+
+勾选自动连线并打开目标应用后，[Store](attention/store.py) 在 `context_links` 暂存项目、目标 Agent、起点、时间及消息指纹，不保存额外的草稿正文。忽略首尾空白和 CRLF 差异。[同步器](attention/follow.py) 仅用没有原始前驱的新会话首轮匹配。命中后在导入事务中消耗记录，并添加带说明的思路关联。`source_turns.parent` 保持不变。记录 24 小时后失效，下次登记时清理。核对用例见[交接测试](tests/test_context.py)。
 
 ## 单文件核心
 
@@ -168,6 +220,21 @@ view = outline([a, b, event])
 - 宿主可以给关键轮次附上 `title` 和 `review`，分别填写当前问题和所属回顾的主题名。例如在两轮里给出同一主题“为什么放弃字数上限”，分别用“长回答读不完”和“限字会漏掉什么？”作标题。`outline` 会将回顾信息和定位原文的 `source` 一起返回，主题不影响原有连线。
 - 继续同一会话传 `source`。若换智能体或原会话只能从末尾续写，省略 `source`，传 `parents=[source]` 保留图上的关系。可选 `context=[a["summary"]]` 会把所列摘要附在问题前。调用方决定发哪些内容。
 - 新主线不传上游。仅在用户发送时调用 `ask`。只接收完成事件的宿主可以跳过此步骤。
+
+### 单独使用上下文交接
+
+只复制 [attention_context.py](attention_context.py) 即可。它可以直接接收上面 `outline` 的输出，也可以由宿主提供自己的节点字典和有向边数组。默认返回路径摘录，遇到多个上游时先用 `select_path` 查看 `options`，通过 `choices={汇合节点: 所选上游}` 指定路径。将某个节点的上游设为 `None` 可在此处截断。没有隐式的文件读取或模型请求。
+
+```python
+from attention_context import build_context
+
+nodes = {"A": {"summary": "确定目标"}, "B": {"summary": "完成原型"}, "C": {"summary": "后续实测"}}
+edges = [("A", "B"), ("B", "C")]
+draft = build_context(nodes, edges, target="B")
+assert "完成原型" in draft and "后续实测" not in draft
+```
+
+`mode="current"` 只取当前轮，`mode="full"` 取选中路径。两者需要 `originals={节点编号: (提问, 回答)}` 或节点自带的 `quote`、`answer`。运行 `python -S attention_context.py` 可从标准输入接收同名参数组成的 UTF-8 JSON 对象，从标准输出取得交接文本。
 
 ### 其他语言的宿主
 
@@ -227,6 +294,30 @@ finally:
 
 自定义适配器在调用它的进程中注册。智能体也可以直接调用 `Store.ingest([节点字典])`。如需常驻服务、消息总线或特定智能体的钩子，建议放在独立进程中，只向存储层提交规范节点。程序不会运行导入文件中的代码或自动关联第三方账号。
 
+### 跟踪另一种本机日志
+
+仅导入一次时用上面的 `register`。需要持续跟踪按行追加的 JSONL 时，宿主可在启动界面和同步线程前调用 [register_log](attention/native.py)。每次启动都需要注册，程序不会从日志加载代码。
+
+```python
+from pathlib import Path
+from attention.native import LogReader, Turn, register_log
+
+def identify(header):
+    if header.get("format") == "sample" and "chat" in header:
+        return header["chat"], ""
+
+def decode(events):
+    for event in events:
+        if event.get("type") == "completed":
+            yield Turn(str(event["id"]), event["question"], event["reply"])
+
+register_log("Sample", LogReader(
+    lambda: Path.home() / "sample" / "sessions", "*.jsonl", identify, decode
+))
+```
+
+第一行是会话头，识别成功返回会话编号和工作目录，其他格式返回 `None`。零个或多个读取器匹配时拒绝接入。解码器在每轮完成处立即产出 `Turn`，同步器据此保存读取位置。若末尾还有未回答的问题，生成器可用 `return True` 通知界面。注册只影响本进程的「接入对话」列表和读取方式，仍由用户选择跟踪的会话。
+
 ### 命令行
 
 下列 PowerShell 命令在桌面版根目录运行。示例用系统临时目录里的独立库，不会把演示节点导入日常看板。
@@ -271,4 +362,4 @@ Remove-Item Env:QT_QPA_PLATFORM
 python package.py
 ```
 
-[打包脚本](package.py) 只收录清单中的文件。`dist/Attention-source.zip` 包含桌面源码、两份文档、示例和测试。`dist/Attention-core.zip` 只含单文件核心、轮次样例和从本指南抽取的核心用法。两个包都排除本地数据库、虚拟环境和用户笔记。
+[打包脚本](package.py) 只收录清单中的文件。`dist/Attention-source.zip` 包含桌面源码、两份文档、示例和测试。`dist/Attention-core.zip` 包含可分别使用的轮次索引和交接模块、轮次样例及本指南的核心用法。两个包都排除本地数据库、虚拟环境和用户笔记。

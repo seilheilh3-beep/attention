@@ -6,7 +6,7 @@ import re
 from time import monotonic
 from urllib.parse import quote, urlencode
 
-from .native import CODEX, UUID, header, identify, root, stream
+from .native import CODEX, DSH, UUID, header, identify, root, stream
 
 
 def directory(value):
@@ -91,6 +91,8 @@ def matches(path, folder, thread):
 class Launch:
     """One short-lived search. Never pick a thread by time or folder alone."""
 
+    agent = CODEX
+
     def __init__(self, project, folder, *, one_off=False):
         self.project = project
         self.folder = folder
@@ -100,6 +102,9 @@ class Launch:
 
     def expired(self):
         return monotonic() >= self.deadline
+
+    def matches(self, path, thread):
+        return thread not in self.known and matches(path, self.folder, thread)
 
     def candidates(self):
         found = {}
@@ -112,3 +117,29 @@ class Launch:
             except (OSError, ValueError, AttributeError, TypeError):
                 continue  # A new file can still be missing part of its header.
         return found
+
+
+def codex_titles():
+    titles = {}
+    try:
+        with (root(CODEX).parent / "session_index.jsonl").open("rb") as lines:
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                    titles[entry["id"]] = entry["thread_name"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return titles
+
+
+def deepseek_title(thread):
+    if not re.fullmatch("session-" + UUID, thread):
+        return ""
+    cache = root(DSH).parent / "storages/session_projcache/sessions" / (thread + ".json")
+    try:
+        title = json.loads(cache.read_bytes())["record"]["rows"]["title"]["val"]
+        return title if isinstance(title, str) else ""
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""

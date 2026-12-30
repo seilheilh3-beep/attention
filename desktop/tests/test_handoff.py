@@ -15,7 +15,7 @@ from attention import Store
 from attention.discovery import enable, watches
 from attention.follow import follow, sources
 from attention.handoff import project_folder
-from attention.native import CODEX
+from attention.native import CODEX, DSH
 from attention.window import MainWindow, QApplication, application
 
 
@@ -40,7 +40,9 @@ class Handoff(unittest.TestCase):
         self.folder.mkdir()
         self.logs = self.home / "sessions"
         self.logs.mkdir()
-        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.home)}))
+        self.dsh_home = self.home / "dsh"
+        self.dsh_home.mkdir()
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.home), "DSH_HOME": str(self.dsh_home)}))
         self.open = self.enterContext(
             patch("attention.window.QDesktopServices.openUrl", return_value=True)
         )
@@ -267,6 +269,85 @@ class Handoff(unittest.TestCase):
         self.assertEqual(len(w.board.nodes), 3)
         self.assertEqual(w.board.edges, [("Codex:" + tid + "#turn1", "Codex:" + tid + "#turn2")])
         self.assertEqual(1, self.open.call_count)
+
+    def test_dsh_opens_an_empty_chat_and_only_follows_its_receipt(self):
+        from test_dsh_bridge import write_log, PARENT, CHILD
+
+        w = self.w
+        w.resize(910, 590)
+        w.unread_button.setText("99 条未读")
+        w.unread_button.show()
+        self.app.processEvents()
+        self.assertTrue(w.dsh_chat_button.isVisible())
+        self.assertTrue(w.new_chat_button.isVisible())
+        for button in (w.dsh_chat_button, w.new_chat_button):
+            self.assertGreaterEqual(button.width(), button.sizeHint().width())
+        self.assertFalse(w.dsh_chat_button.geometry().intersects(w.new_chat_button.geometry()))
+        sessions = self.dsh_home / "sessions" / "test"
+        path = sessions / PARENT / "session.v4.jsonl"
+        write_log(path, "")  # DSH may resume its existing blank draft.
+        w.dsh_chat_button.click()
+        self.assertEqual(self.open.call_args.args[0].toString(), "dsh://open")
+        req = w.launch
+        payload = json.loads(req.path.read_text("ascii"))
+        self.assertEqual(set(payload), {"token", "expires", "action"})
+        self.assertEqual(payload["action"], "new")
+        self.assertFalse(w.new_chat_button.isEnabled())
+        self.assertFalse(w.dsh_chat_button.isEnabled())
+        write_log(sessions / CHILD / "session.v4.jsonl", "B")
+        req.ack.write_text("wrong:" + CHILD, encoding="ascii")
+        enable(self.store, "P", self.folder)
+        self.tick()
+        self.assertEqual(w.choices.count(), 0)
+        self.assertIs(w.launch, req)
+        req.ack.write_text(req.token + ":" + PARENT, encoding="ascii")
+        self.tick()
+        self.assertEqual(w.choices.count(), 1)
+        self.assertEqual(w.choices.currentData(), (PARENT, path.resolve()))
+        self.assertNotIn(("P", DSH, PARENT), sources(self.store))
+        self.assertFalse(req.path.exists() or req.ack.exists())
+        w.confirm.click()
+        self.assertIn(("P", DSH, PARENT), sources(self.store))
+        self.assertNotIn(("P", DSH, CHILD), sources(self.store))
+        self.assertTrue(w.dsh_chat_button.isEnabled())
+        self.assertTrue(w.new_chat_button.isEnabled())
+        write_log(path, "A")
+        self.tick()
+        self.assertEqual(w.selected, f"{DSH}:{PARENT}#1")
+        self.assertEqual(self.open.call_count, 1)
+
+    def test_dsh_failure_cancel_timeout_and_stale_header(self):
+        from test_dsh_bridge import write_log, PARENT
+
+        w = self.w
+        self.open.return_value = False
+        w.dsh_chat_button.click()
+        self.assertIsNone(w.launch)
+        self.assertFalse((self.dsh_home / "attention-open.json").exists())
+        self.open.return_value = True
+        w.dsh_chat_button.click()
+        first = w.launch
+        w.cancel_launch()
+        self.assertFalse(first.path.exists())
+        w.dsh_chat_button.click()
+        w.launch.expires = 0
+        self.tick()
+        self.assertIsNone(w.launch)
+        self.assertIn("插件", w.tip.text())
+        w.dsh_chat_button.click()
+        req = w.launch
+        req.ack.write_text(req.token + ":" + PARENT, encoding="ascii")
+        self.tick()
+        self.assertEqual(w.choices.count(), 0)
+        path = self.dsh_home / "sessions" / "w" / PARENT / "session.v4.jsonl"
+        write_log(path, "A")
+        self.tick()
+        self.assertEqual(w.choices.count(), 1)
+        write_log(path, "A", inherited=True)
+        w.confirm.click()
+        self.assertNotIn(("P", DSH, PARENT), sources(self.store))
+        w.open_project("Q")
+        self.assertIsNone(w.launch)
 
     def test_prefill_is_optional_and_no_auto_send(self):
         question = "a+b & 中文 / #100% ?\n再问"

@@ -8,6 +8,7 @@ from .adapters import ADAPTERS
 from .follow import follow, sync_all, stop, sources
 from .discovery import enable, disable
 from .native import CODEX, discover
+from .service import WorkService
 
 
 def main():
@@ -72,7 +73,8 @@ def main():
             stop(store, (args.project, args.agent, args.thread))
             result = dict(project=args.project, stopped=True)
         elif args.cmd == "sync":
-            counts, errors = sync_all(store)
+            report = WorkService(store).sync()
+            counts, errors = report.counts, report.errors
             result = dict(added=sum(counts.values()), errors=errors)
         elif args.cmd == "ingest":
             data = sys.stdin.buffer.read() if args.path == "-" else Path(args.path).read_bytes()

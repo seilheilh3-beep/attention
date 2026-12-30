@@ -5,9 +5,11 @@ from datetime import datetime
 from html import escape
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from PyQt5.QtCore import Qt, QTimer, QUrl, QSize, QSettings, QRectF, QSaveFile, QIODevice, QPoint
 from PyQt5.QtGui import (
+    QColor,
     QIcon,
     QPainter,
     QFontDatabase,
@@ -41,6 +43,7 @@ from PyQt5.QtWidgets import (
 )
 from .model import STATUS
 from .canvas import Canvas, Legend
+from .focus import Visits, thread_topic
 from .phases import phases, read_titles
 from .review import Review
 from .theme import icon, ui, font, mix
@@ -48,6 +51,9 @@ from .landscape import landscape
 from .adapters import read_records, normalize
 from .store import ROOT
 from .native import CODEX, DSH, UUID, Turn
+from .dsh import Navigation
+from .service import WorkService
+from .context_ui import ContextDialog
 from .notes import (
     KINDS,
     create_note,
@@ -57,14 +63,11 @@ from .notes import (
     transcript,
     write_new,
 )
-from .handoff import Launch, directory, matches, new_chat_url, project_folder
-from .follow import attach_dsh_fork, follow, pending, reconnect, sources, stop
-from .discovery import Discovery, watches, enable, disable
+from .handoff import directory, new_chat_url, deepseek_title, codex_titles
 from .session_ui import (
     Picker,
     ForkDSH,
     Poll,
-    deepseek_title,
     show_original,
     ReadTurns,
     ReadDialog,
@@ -430,19 +433,52 @@ def seed(store):
     store.save(second, board, rev)
 
 
+class VisitButton(QPushButton):
+    """A compact shortcut with a label that fits the remaining window width."""
+
+    def __init__(self, parent, index):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setMaximumWidth(224)
+        self.setFixedHeight(30)
+        self.setObjectName("visit")
+        self.clicked.connect(lambda: parent.resume_visit(self.entry))
+        self.index = index
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        view = self.window().view
+        uid = self.entry.uid
+        key = view.orb_for.get(uid, view.anchors.get(uid, uid))
+        color = view.tones.get(key) if self.entry.project == self.window().name else None
+        p.setBrush(QColor(color or ui.branches[self.index]))
+        p.drawEllipse(QRectF(11, 12, 6, 6))
+        p.setPen(QColor(ui.ink))
+        p.setFont(font(14, True))
+        rect = self.rect().adjusted(25, 0, -10, 0)
+        text = p.fontMetrics().elidedText(self.accessibleName(), Qt.ElideRight, rect.width())
+        p.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, store):
         super().__init__()
-        self.store = store
+        self.standalone = not isinstance(store, WorkService)
+        self.service = WorkService(store) if self.standalone else store
+        self.store = store = self.service.boards
+        self._rendered = self.service.report
         self.poll = self.reader = None
         self.read_requests = {}
         self.panes = {}
-        self.links = sources(store)
+        self.links = self.service.links()
         self.fork_job = None
-        self.discovery = Discovery()
-        self.watches = watches(store)
-        self.activity = {}
-        self.launch = None
+        self.watches = self.service.watches()
+        self.work = self.service.snapshot(links=self.links)
+        self.live = {}
         self.wait_for_turn = {}
         self.folders = {}
         self.note_dir = ""
@@ -460,17 +496,21 @@ class MainWindow(QMainWindow):
         self.name = self.selected = None
         self.revision = 0
         self.view = Canvas()
+        self.visits = Visits(self.pref)
+        self.visit_titles = {}
+        self.session_names = {}
+        self.named_sources = None
         self.expanded = set()
         self.phase_titles = read_titles(store.path.with_name("phases.json")) if self.pref else {}
         self.compact = self.pref is None or self.pref.value("view/phases", "on") != "off"
         self.view.expandPhase.connect(self.expand_phase)
+        self.view.expandLine.connect(self.expand_line)
         self.view.selected.connect(self.select_from_graph)
         self.view.activated.connect(self.jump_to_node)
         self.jump_menu = QMenu(self)
         self.location = None
         self.unread = []
         self.inbox = {}
-        self.unread_cache = {}
         self.view.operation.connect(self.operate)
         self.view.hint.connect(self.notice)
         root = QWidget()
@@ -480,7 +520,8 @@ class MainWindow(QMainWindow):
         header.setObjectName("header")
         self.mark = symbol("mark", size=37)
         h.addWidget(self.mark)
-        h.addWidget(label("Attention", "brand"))
+        self.brand = label("Attention", "brand")
+        h.addWidget(self.brand)
         h.addSpacing(13)
         h.addWidget(divider())
         h.addSpacing(6)
@@ -503,7 +544,12 @@ class MainWindow(QMainWindow):
         h.addWidget(divider())
         h.addSpacing(4)
         h.addWidget(button("文件", self.import_menu, "flat", "导入、导出或管理跟踪"))
-        h.addWidget(button("接入对话", self.pick_session, "flat", "跟踪已有的 Codex 或 DeepSeek 会话"))
+        h.addWidget(button("接入对话", self.pick_session, "flat", "跟踪已支持的本机会话"))
+        self.dsh_chat_button = button(
+            "在 DSH 新建", self.new_dsh_chat, "main",
+            "在 DeepSeek Harness 当前工作区打开空白会话。需要启用 Attention 插件 0.3.0 或以上版本。"
+        )
+        h.addWidget(self.dsh_chat_button)
         self.new_chat_button = button(
             "在 Codex 新建", self.new_chat, "main", "使用默认工作区。点右侧箭头可临时换工作区。", "source"
         )
@@ -518,6 +564,11 @@ class MainWindow(QMainWindow):
         split.addWidget(self.workspace_button)
         h.addLayout(split)
         main.addWidget(header)
+        self.live_button = button("", self.show_live, "flat", "查看正在处理的会话", "down")
+        self.live_button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.live_button.hide()
+        self.live_menu = QMenu(self)
+        main.addWidget(self.live_button)
         mid = QHBoxLayout()
         mid.setSpacing(0)
         main.addLayout(mid, 1)
@@ -528,6 +579,7 @@ class MainWindow(QMainWindow):
         self.review.hide()
         self.review.chosen.connect(self.select)
         self.review.read_point.connect(self.mark_read)
+        self.review.read_point.connect(self.remember)
         self.review.opened.connect(self.jump_to_turn)
         self.review.back.connect(self.leave_review)
         self.review.latest.clicked.connect(self.jump_latest)
@@ -548,7 +600,7 @@ class MainWindow(QMainWindow):
         self.recover = button("接回原线", lambda: self.operate("restore", ()))
         self.link = button(
             "连线",
-            lambda: self.view.set_link(self.link.isChecked()),
+            self.toggle_link,
             tip="添加思路关联，保留原会话顺序",
             glyph="connect",
         )
@@ -557,6 +609,21 @@ class MainWindow(QMainWindow):
         for b in (self.undo, self.redo, self.recover, self.link):
             t.addWidget(b)
         left.addWidget(tools)
+        shelf, row = strip(42, 18)
+        shelf.setObjectName("canvasBar")
+        self.recents = button("最近常看", self.show_visits, "flat", "近 14 天主动打开的会话", "down")
+        row.addWidget(self.recents)
+        self.visit_menu = QMenu(self)
+        self.shortcuts = [VisitButton(self, i) for i in range(3)]
+        for b in self.shortcuts:
+            row.addWidget(b, 1)
+        self.visit_hint = label("点击星球展开脉络，常看的会话会留在这里", "sub")
+        self.visit_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.visit_hint, 1)
+        row.addStretch(0)
+        self.focus_button = button("全部展开", self.toggle_lines, "flat", "自动展开思考中的脉络，或查看全部主线")
+        row.addWidget(self.focus_button)
+        left.addWidget(shelf)
         self.connect_bar, row = strip(50, 20)
         self.connect_bar.setObjectName("canvasBar")
         self.connect_hint = label("", "sub")
@@ -571,7 +638,7 @@ class MainWindow(QMainWindow):
         self.confirm = button("接入", self.confirm_launch, "main", "只跟踪选中的会话")
         self.choices.currentIndexChanged.connect(lambda i: self.confirm.setEnabled(i >= 0))
         row.addWidget(self.confirm)
-        row.addWidget(button("取消", self.cancel_launch, "flat", "停止查找，保留 Codex 会话"))
+        row.addWidget(button("取消", self.cancel_launch, "flat", "停止查找，保留原应用里的会话"))
         left.addWidget(self.connect_bar)
         self.connect_bar.hide()
         left.addWidget(self.view, 1)
@@ -627,11 +694,23 @@ class MainWindow(QMainWindow):
         )
         self.view.setFocus()
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start(1500)
+        # A hosted window only renders snapshots. The monitor runs without
+        # Qt, including while the window is closed or a modal dialog is open.
+        self.timer.timeout.connect(lambda: self.refresh(self.standalone))
+        self.timer.start(750 if self.service.running else 1500)
+
+    @property
+    def launch(self):
+        return self.service.search
+
+    @property
+    def live_until(self):
+        return self.work.next_change
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "brand"):
+            self.brand.setVisible(self.width() >= 1050)
         if hasattr(self, "scroll") and self.scroll.widget() is not None:
             self.sidebar.setFixedWidth(min(460, max(312, round(self.width() * 0.31))))
             self.scroll.widget().findChild(Scenery).setFixedHeight(self.art_height())
@@ -660,7 +739,7 @@ class MainWindow(QMainWindow):
         if self.review.isHidden():
             self.view.set_board(self.board, self.selected)
             self.view.pending = pending
-            self.select(self.selected)
+            self.inspect(self.selected)
         else:
             self.review.load(self.board, self.selected, redraw=True)
 
@@ -674,32 +753,41 @@ class MainWindow(QMainWindow):
             self.tip_timeout.start(5500)
 
     def refresh(self, check_files=True):
+        if self.live_until is not None and time.time() >= self.live_until:
+            self.update_live()
         if self.launch and self.launch.expired():
+            no_ack = self.launch.agent == DSH and not self.launch.thread
             self.cancel_launch()
-            self.notice("已停止查找。可用「接入对话」选择已发送的会话。")
+            self.notice("未收到 DSH 确认。请启用 Attention 插件 0.3.0 或以上版本并重启 DSH。"
+                        if no_ack else "已停止查找。可用「接入对话」选择已发送的会话。")
         if self.view.drag or QApplication.activeModalWidget() or QApplication.activePopupWidget():
             return
         try:
-            current_watches = watches(self.store)
+            current_watches = self.service.watches()
             settings_changed = current_watches != self.watches
             self.watches = current_watches
             if (
                 settings_changed
                 and self.launch
+                and self.launch.agent == CODEX
                 and self.name in self.watches
                 and self.watches[self.name][0] == self.launch.folder
             ):
                 self.cancel_launch()
-            if (
-                check_files
-                and self.poll is None
-                and str(self.store.path) != ":memory:"
-                and (self.launch or self.watches or pending(self.store))
-            ):
-                self.poll = Poll(self.store.path, self.launch, self.discovery, self.activity)
+            if (check_files and self.standalone and not self.service.running
+                    and self.poll is None and str(self.service.path) != ":memory:"):
+                self.poll = Poll(self.service)
                 self.poll.finished.connect(self.polled)
                 self.poll.start()
-            links = sources(self.store)
+            report = self.service.report
+            progress = report.activity != self._rendered.activity
+            if report is not self._rendered:
+                if report.search and report.search is self.launch and report.candidates is not None:
+                    self.offer_launch(report.candidates)
+                if report.errors and report.errors != self._rendered.errors:
+                    self.notice(report.errors[0])
+                self._rendered = report
+            links = self.service.links()
             changed = self.links != links
             new_sources = [key for key in links if key[0] == self.name and key not in self.links]
             self.links = links
@@ -709,7 +797,7 @@ class MainWindow(QMainWindow):
                 self.update_projects()
             if current.get(self.name) != self.revision:
                 old = set(self.board.nodes)
-                old_threads = {n.get("thread") for n in self.board.nodes.values()}
+                old_threads = {(n["agent"], n.get("thread")) for n in self.board.nodes.values()}
                 at = self.selected
                 self.open_project(self.name)
                 fresh = [k for k in self.board.nodes if k not in old]
@@ -729,20 +817,21 @@ class MainWindow(QMainWindow):
                 )
                 if first:
                     self.wait_for_turn.pop(self.name, None)
-                elif self.name in self.watches:
+                else:
                     for k in reversed(fresh):
                         node = self.board.nodes[k]
                         thread = node.get("thread")
                         if (
                             node["agent"] == CODEX
-                            and thread not in old_threads
+                            and (CODEX, thread) not in old_threads
                             and (self.name, CODEX, thread) in links
+                            and (self.name in self.watches or k in self.view.fork_heads)
                         ):
                             first = k
                             break
                 if first:
                     self.show_board(first)
-                    self.focus_turn(first)
+                    self.view.reveal(first)
                 elif fresh and (
                     not old or any(a == at and b in fresh for a, b in self.board.edges)
                 ):
@@ -751,17 +840,17 @@ class MainWindow(QMainWindow):
                         if a in trail and b in fresh:
                             trail.add(b)
                     latest = next((k for k in reversed(fresh) if k in trail or not old), None)
-                    if latest in self.view.rects:
+                    if latest in self.view.g.visible:
                         self.show_board(latest)
                         self.view.reveal(latest)
                 self.notice(f"收到 {len(fresh)} 条新记录" if fresh else "已载入外部更新")
             else:
-                if changed or settings_changed:
+                if changed or settings_changed or progress:
                     self.update_count()
                 else:
                     self.update_unread()
                 if changed:
-                    self.select(self.selected)
+                    self.inspect(self.selected)
                 if new_sources:
                     self.notice("已发现新会话，完成首轮问答后上图。")
             new = [name for name, _ in self.inbox.keys() - previous.keys() if name != self.name]
@@ -775,19 +864,8 @@ class MainWindow(QMainWindow):
 
     def polled(self):
         poll, self.poll = self.poll, None
-        counts, errors = poll.result
-        changed = self.activity != poll.activity
-        self.activity = poll.activity
-        if poll.launch and poll.launch is self.launch and poll.found is not None:
-            self.offer_launch(poll.found)
         poll.deleteLater()
-        if counts or self.watches or changed:
-            self.refresh(False)
-        if changed:
-            self.activity = {k: v for k, v in self.activity.items() if k in self.links}
-            self.update_count()
-        if errors:
-            self.notice(errors[0])
+        self.refresh(False)
 
     def fork_dsh(self, uid):
         if self.fork_job:
@@ -826,8 +904,8 @@ class MainWindow(QMainWindow):
             return
         child = job.result[0]
         try:
-            attach_dsh_fork(self.store, job.origin, job.turn, job.result)
-            self.links = sources(self.store)
+            self.service.attach_fork(job.origin, job.turn, job.result)
+            self.links = self.service.links()
         except (ValueError, OSError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "分叉已创建", f"{child}\n未接入看板。{exc}")
             return
@@ -853,9 +931,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "接入失败", str(exc))
 
     def attach_session(self, name, path, *, one_off=False):
-        key, count = follow(self.store, name, path, one_off=one_off)
-        self.links = sources(self.store)
-        if self.launch and key[0] == self.launch.project and key[1] == CODEX:
+        key, count = self.service.attach(name, path, one_off=one_off)
+        self.links = self.service.links()
+        if self.launch and key[:2] == (self.launch.project, self.launch.agent):
             self.cancel_launch()
         self.open_project(key[0])
         latest = next(
@@ -869,7 +947,7 @@ class MainWindow(QMainWindow):
         if latest:
             self.wait_for_turn.pop(key[0], None)
             self.show_board(self.board.owner()[latest], True)
-            self.notice(f"已接入 {key[1]} · 新增 {count} 轮 · 窗口打开时自动跟踪")
+            self.notice(f"已接入 {key[1]} · 新增 {count} 轮 · 已开启自动跟踪")
         else:
             self.wait_for_turn[key[0]] = key
             self.notice("已接入，等第一轮回答完成后显示节点。")
@@ -878,7 +956,7 @@ class MainWindow(QMainWindow):
         try:
             if self.poll:
                 self.poll.wait()
-            _, count = reconnect(self.store, self.name, uid)
+            _, count = self.service.reconnect(self.name, uid)
             self.refresh(False)
             self.notice(f"已恢复这段会话的同步，补回 {count} 轮。")
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -887,12 +965,12 @@ class MainWindow(QMainWindow):
     def disconnect_session(self, key):
         if self.poll:
             self.poll.wait()
-        stop(self.store, key)
+        self.service.detach(key)
         if self.location and self.location.origin == key:
             self.return_from_location()
         if self.wait_for_turn.get(key[0]) == key:
             self.wait_for_turn.pop(key[0])
-        self.links = sources(self.store)
+        self.links = self.service.links()
         self.show_board(self.selected)
         self.notice("已停止跟踪，现有脉络保留。")
 
@@ -900,7 +978,7 @@ class MainWindow(QMainWindow):
         _, agent, thread = key
         if agent == CODEX and re.fullmatch(UUID, thread or ""):
             url = "codex://threads/" + thread
-        elif agent == DSH:
+        elif agent == DSH and re.fullmatch("session-" + UUID, thread or ""):
             url = "dsh://open"
         else:
             self.notice("会话标识不支持跳转。")
@@ -932,20 +1010,26 @@ class MainWindow(QMainWindow):
         node = self.board.nodes.get(key)
         if not node:
             return
+        self.remember(key)
         origin = (self.name, node["agent"], node.get("thread"))
         path = self.links.get(origin)
         opened = False
+        navigation = None
         if origin[1] == CODEX and re.fullmatch(UUID, origin[2] or ""):
+            opened = self.open_native(origin)
+        elif origin[1] == DSH and path:
+            try:
+                navigation = Navigation(path, origin[2])
+            except (ValueError, OSError):
+                pass  # External snapshots can still be read in the location card.
             opened = self.open_native(origin)
         elif node.get("url"):
             url = QUrl(node["url"])
             if url.scheme() in ("http", "https") and url.host():
                 opened = QDesktopServices.openUrl(url)
-        elif origin[1] == DSH and path:
-            opened = self.open_native(origin)
-        self.present_location(key, opened)
+        self.present_location(key, opened, navigation)
 
-    def present_location(self, key, opened):
+    def present_location(self, key, opened, navigation=None):
         node = self.board.nodes[key]
         origin = (self.name, node["agent"], node.get("thread"))
         path = self.links.get(origin)
@@ -955,7 +1039,7 @@ class MainWindow(QMainWindow):
             self.location.dismissed.connect(self.dismiss_location)
             self.location.viewed.connect(self.location_viewed)
         self.location_key = key
-        self.location.present(origin, path, node, opened)
+        self.location.present(origin, path, node, opened, navigation)
         self.update_location()
         if opened:
             self.hide()
@@ -971,7 +1055,7 @@ class MainWindow(QMainWindow):
             for k, n in self.board.nodes.items()
             if n.get("turn") and (self.name, n["agent"], n.get("thread")) == card.origin
         }
-        card.sync_state(turns, set(self.unread), self.activity.get(card.origin, (None, False))[1])
+        card.sync_state(turns, set(self.unread), self.work.activity.get(card.origin, (None, False))[1])
         others = self.other_unread()
         card.other_replies.setVisible(bool(others))
         if others:
@@ -1032,6 +1116,7 @@ class MainWindow(QMainWindow):
         self.mark_read(key)
 
     def show_member(self, key):
+        self.remember(key)
         self.review.hide()
         self.map_panel.show()
         self.goto_node(self.board.owner()[key])
@@ -1043,39 +1128,27 @@ class MainWindow(QMainWindow):
     def select_from_graph(self, key):
         self.select(key)
         if isinstance(key, str) and len(self.view.g.groups.get(key, [])) == 1:
+            self.remember(key)
             self.mark_read(key)
 
     def mark_read(self, key):
         if key in self.unread:
             try:
-                self.store.mark_read(self.name, key)
+                self.service.mark_read(self.name, key)
                 self.update_unread()
             except sqlite3.Error as exc:
                 self.notice(str(exc))
 
     def update_unread(self):
-        # Keep only captions, never entire background boards. Undo can leave
-        # unread rows whose nodes are absent from the current history position.
-        cache = {}
         inbox = {}
-        for name, snapshot in self.store.unread_projects().items():
-            old = self.unread_cache.get(name)
-            if old and old[0] == snapshot:
-                labels = old[1]
-            else:
-                rev, keys = snapshot
-                current = (name, rev) == (self.name, self.revision)
-                board = self.board if current else self.store.load(name)[0]
-                labels = {
-                    (name, k): f"{name} · {self.question_label(k, board)}"
-                    for k in board.nodes
-                    if k in keys
-                }
-            cache[name] = (snapshot, labels)
-            inbox.update(labels)
-        self.unread_cache = cache
+        for ref, text in self.service.inbox().items():
+            text = " ".join(text.split())
+            inbox[ref] = ref[0] + " · " + (text if len(text) <= 35 else text[:34] + "…")
         self.inbox = inbox
         self.unread = [key for name, key in inbox if name == self.name]
+        if self.view.unread != set(self.unread):
+            self.view.unread = set(self.unread)
+            self.view.update()
         self.unread_button.setVisible(bool(inbox))
         if inbox:
             self.unread_button.setText(f"{len(inbox)} 条未读")
@@ -1117,6 +1190,119 @@ class MainWindow(QMainWindow):
             self.show_member(key)
             self.mark_read(key)
 
+    def remember(self, uid):
+        node = self.board.nodes.get(uid)
+        if node and node.get("turn") and self.visits.record(self.name, uid, node):
+            self.update_visits()
+
+    def load_session_names(self):
+        """Resolve only tracked sessions. Never read the host indexes during paint."""
+        sources = frozenset(self.links)
+        if sources == self.named_sources:
+            return
+        self.named_sources = sources
+        names = codex_titles() if any(agent == CODEX for _, agent, _ in sources) else {}
+        self.session_names = {
+            (project, agent, thread): (names.get(thread, "") if agent == CODEX else deepseek_title(thread))
+            for project, agent, thread in sources if agent in (CODEX, DSH)
+        }
+        self.visit_titles.clear()
+
+    def visit_title(self, entry):
+        name, uid = entry.project, entry.uid
+        if name == self.name:
+            node = self.board.nodes.get(uid)
+            if node and (entry.agent, entry.thread) in self.topics:
+                return self.topics[entry.agent, entry.thread]
+        else:
+            if name not in self.names:
+                return ""
+            if (name, uid) in self.visit_titles:
+                return self.visit_titles[name, uid]
+            board, _ = self.store.load(name)
+            node = board.nodes.get(uid)
+            if node:
+                node = next((n for n in board.nodes.values() if n["agent"] == entry.agent
+                             and n.get("thread") == entry.thread), node)
+        title = thread_topic(node, self.session_names.get(entry.identity)) if node else ""
+        if title:
+            self.visit_titles[name, uid] = title
+        return title
+
+    def update_visits(self):
+        if self.visits.prune(int(time.time())):
+            self.visits.save()
+        retained = {(v.project, v.uid) for v in self.visits.items}
+        self.visit_titles = {k: v for k, v in self.visit_titles.items() if k in retained}
+        featured = self.visits.featured()
+        self.visit_hint.setVisible(not featured)
+        self.recents.setEnabled(bool(featured))
+        for i, b in enumerate(self.shortcuts):
+            b.setVisible(i < len(featured))
+            if i < len(featured):
+                v = b.entry = featured[i]
+                title = self.visit_title(v) or "已移除的记录"
+                suffix = "" if v.project == self.name else "  /  " + v.project
+                b.setAccessibleName(title + suffix)
+                kind = "上次打开" if i == 0 else "最近常看"
+                b.setToolTip(f"{kind}  ·  {v.project}  ·  {len(v.times)} 次\n{title}")
+                b.update()
+
+    def show_visits(self):
+        menu = self.visit_menu
+        menu.clear()
+        menu.addAction("近 14 天  ·  按上次打开时间排列").setEnabled(False)
+        for v in self.visits.items:
+            title = self.visit_title(v) or "已移除的记录"
+            date = datetime.fromtimestamp(v.times[-1]).strftime("%m/%d %H:%M")
+            text = f"{date}   {v.project}  /  {title[:30]}   ·   {len(v.times)} 次"
+            menu.addAction(text.replace("&", "&&")).triggered.connect(
+                lambda checked, entry=v: self.resume_visit(entry)
+            )
+        menu.addSeparator()
+        menu.addAction("清空访问记录").triggered.connect(self.clear_visits)
+        menu.popup(self.recents.mapToGlobal(self.recents.rect().bottomLeft()))
+
+    def clear_visits(self):
+        self.visits.clear()
+        self.visit_titles.clear()
+        self.update_visits()
+
+    def resume_visit(self, entry):
+        if entry.project in self.store.projects():
+            if self.name != entry.project:
+                self.open_project(entry.project)
+            if entry.uid in self.board.nodes:
+                self.show_member(entry.uid)
+                self.mark_read(entry.uid)
+                return
+        if entry in self.visits.items:
+            self.visits.items.remove(entry)
+            self.visits.save()
+            self.update_visits()
+        self.notice("这轮对话已不在看板上，已移除快捷入口。")
+
+    def toggle_link(self):
+        enabled = self.link.isChecked()
+        if enabled and self.view.orbs:
+            self.view.show_all = True
+            self.show_board(self.selected, True)
+        self.view.set_link(enabled)
+
+    def toggle_lines(self):
+        self.view.set_link(False)
+        self.view.show_all = not (self.view.show_all or self.view.opened)
+        self.view.opened.clear()
+        self.show_board(self.selected, True)
+
+    def expand_line(self, root):
+        line = self.view.orbs[root]
+        owner = self.board.owner()
+        target = next((v.uid for v in self.visits.items
+                       if v.project == self.name and v.uid in line.members
+                       and owner[v.uid] in self.view.g.visible), line.latest)
+        self.show_member(target)
+
     def update_projects(self):
         self.names = list(self.store.projects())
         self.projects.clear()
@@ -1130,6 +1316,9 @@ class MainWindow(QMainWindow):
     def open_project(self, name):
         switch = self.name != name
         if switch:
+            self.named_sources = None
+            self.view.opened.clear()
+            self.view.show_all = False
             self.expanded.clear()
             self.review.hide()
             self.map_panel.show()
@@ -1175,6 +1364,7 @@ class MainWindow(QMainWindow):
     def goto_node(self, key):
         if not key:
             return
+        self.view.opened.add(key)
         if key not in self.view.g.visible:
             self.board.reveal(key)
             try:
@@ -1189,6 +1379,9 @@ class MainWindow(QMainWindow):
     def focus_turn(self, key):
         if not self.review.isHidden():
             return
+        if key in self.view.orb_for:
+            self.view.opened.add(key)
+            self.show_board(key, True)
         if key in self.view.rects:
             target = min(1.0, (self.view.width() - 32) / self.view.rects[key].width())
             if self.view.scale < 0.75 or self.view.scale > max(target, 1.2):
@@ -1235,18 +1428,23 @@ class MainWindow(QMainWindow):
 
     def collapse_phase(self, head):
         self.expanded.discard(head)
+        self.view.opened.add(head)
         self.view.set_link(False)
         self.show_board(head)
         self.focus_turn(head)
 
     def show_board(self, selected, reset=False):
         board = self.board
+        self.load_session_names()
+        self.topics, self.view.topic_titles = {}, {}
         self.thread_numbers = {}
-        for n in board.nodes.values():
+        for uid, n in board.nodes.items():
             if n.get("thread"):
-                self.thread_numbers.setdefault(
-                    (n["agent"], n["thread"]), len(self.thread_numbers) + 1
-                )
+                ref = n["agent"], n["thread"]
+                self.thread_numbers.setdefault(ref, len(self.thread_numbers) + 1)
+                if ref not in self.topics and n.get("turn"):
+                    name = self.session_names.get((self.name, *ref), "")
+                    self.topics[ref] = self.view.topic_titles[uid] = thread_topic(n, name)
         has_reviews = bool(board.reviews())
         self.review_button.setVisible(has_reviews)
         if not has_reviews:
@@ -1280,12 +1478,14 @@ class MainWindow(QMainWindow):
                 ),
                 selected,
             )
+        self.work = self.service.snapshot(self.name, links=self.links)
+        thinking = self.thinking_turns()
+        reset = reset or thinking != self.view.thinking
+        self.view.thinking = thinking
         self.view.set_board(board, selected, reset)
-        if reset and selected:
-            if board.nodes.get(selected, {}).get("turn"):
-                self.focus_turn(selected)
-            else:
-                self.view.reveal(selected)
+        self.update_visits()
+        if reset:
+            self.frame_focus(selected)
         self.update_count()
         steps = self.store.steps(self.name)
         self.undo.setEnabled(-1 in steps)
@@ -1294,15 +1494,97 @@ class MainWindow(QMainWindow):
         if board.cuts:
             self.recover.setText(f"接回 {len(board.cuts[-1])} 条线")
         if self.review.isHidden():
-            self.select(selected)
+            self.inspect(selected)
         else:
             self.review.load(board, self.selected)
 
+    def thinking_turns(self):
+        return {uid for uid, key in self.work.markers(self.name)
+                if self.work.live[key] == "thinking"}
+
+    def frame_focus(self, selected):
+        if self.view.scale >= .75:
+            return
+        live = next((k for k in reversed(self.board.nodes) if k in self.view.thinking), None)
+        key = self.board.owner().get(live, selected)
+        if (key in self.view.rects and key not in self.view.orbs
+                and self.board.nodes[key].get("turn")):
+            self.focus_turn(key)
+
+    def update_live(self):
+        self.work = self.service.snapshot(self.name, links=self.links)
+        thinking = self.thinking_turns()
+        if thinking != self.view.thinking:
+            self.view.thinking = thinking
+            if not self.view.show_all:
+                self.view.set_board(self.board, self.selected, True)
+                self.frame_focus(self.selected)
+        self.focus_button.setText("收起空闲" if self.view.show_all or self.view.opened else "全部展开")
+        self.focus_button.setVisible(bool(self.view.orbs or self.view.opened or self.view.show_all))
+        labels = {"thinking": "思考中", "waiting": "待回复", "empty_fork": "新分叉"}
+        live = {}
+        for key, kind in self.work.live.items():
+            state = self.work.activity[key]
+            prefix = "分叉 · " if state.branch and state.waiting else ""
+            live[key] = prefix + labels[kind]
+        self.view.set_activity((uid, live[key]) for uid, key in self.work.markers(self.name))
+        self.live = live
+        self.live_button.setVisible(bool(live))
+        if not live:
+            return
+        key = self.work.primary(self.name)
+        status = live[key]
+        state = self.work.activity[key]
+        scope = key[0] if key[0] != self.name else ("DSH" if key[1] == DSH else key[1])
+        desc = ""
+        if key[0] == self.name:
+            desc = state.question or ("等待首次提问" if not state.waiting else key[2][-6:])
+        extra = f"    另有 {len(live) - 1} 条" if len(live) > 1 else ""
+        caption = "  ·  ".join(filter(None, (status, scope, desc[:36]))) + extra
+        self.live_button.setText(caption.replace("&", "&&"))
+        self.live_button.setAccessibleName(caption)
+        self.live_button.setToolTip("按会话日志判断。选择一条回到原应用，超过 15 分钟没有新记录时显示待回复。")
+        self.live_button.setStyleSheet(f"color:{ui.accent};background:{ui.surface};font-weight:bold")
+
+    def show_live(self):
+        menu = self.live_menu
+        menu.clear()
+        for key, status in self.live.items():
+            name, agent, thread = key
+            question = self.work.activity[key].question[:36]
+            text = "  ·  ".join(filter(None, (name, status, question, "打开 " + agent, thread[-6:])))
+            action = menu.addAction(text.replace("&", "&&"))
+            action.triggered.connect(lambda checked, k=key: self.open_live(k))
+        menu.popup(self.live_button.mapToGlobal(self.live_button.rect().bottomLeft()))
+
+    def open_live(self, key):
+        if key not in self.live or key not in self.links:
+            self.notice("这条会话的状态已更新。")
+            return
+        uid = self.work.activity[key].anchor
+        if key[0] == self.name and self.board.nodes.get(uid, {}).get("thread") == key[2]:
+            self.remember(uid)
+        if key[1] == DSH:
+            try:
+                request = Navigation(self.links[key], key[2])
+            except (ValueError, OSError) as exc:
+                self.notice(str(exc))
+                return
+            if self.open_native(key):
+                QTimer.singleShot(21000, request.close)
+            else:
+                request.close()
+        else:
+            self.open_native(key)
+
     def update_count(self):
+        self.update_live()
         self.update_unread()
         graph = self.view.g
         watched = sum(name == self.name for name, _, _ in self.links)
         info = f"{len(graph.roots)} 条主线    {len(graph.groups)} 个节点"
+        if self.view.fork_heads:
+            info = f"{len(self.view.fork_heads)} 处分叉    " + info
         if self.name in self.watches:
             info += f"    自动发现 · {watched} 个会话"
             tip = f"自动发现 Codex 桌面会话 · {self.watches[self.name][0]}\n可在「文件」中关闭"
@@ -1310,10 +1592,7 @@ class MainWindow(QMainWindow):
             if watched:
                 info += f"    跟踪 {watched} 个会话"
             tip = "在「文件」中开启项目自动发现"
-        waiting = sum(
-            key[0] == self.name and key in self.links and value[1]
-            for key, value in self.activity.items()
-        )
+        waiting = self.work.waiting(self.name)
         if waiting:
             info = f"{waiting} 轮待回复    " + info
         self.count.setText(info)
@@ -1375,6 +1654,12 @@ class MainWindow(QMainWindow):
         return f"{n['agent']} · 会话 {number}" if number else n["agent"]
 
     def select(self, key):
+        if self.review.isHidden() and key in self.view.orb_for:
+            self.goto_node(key)
+        else:
+            self.inspect(key)
+
+    def inspect(self, key):
         self.selected = key
         self.note_fields = {}
         self.read_requests = {}
@@ -1386,7 +1671,7 @@ class MainWindow(QMainWindow):
             old.deleteLater()
         panel = QWidget()
         stack = section(panel)
-        tone = self.view.tones.get(key, ui.accent)
+        tone = self.view.tones.get(self.view.orb_for.get(key, key), ui.accent)
         art = Scenery(tone)
         art.setFixedHeight(self.art_height())
         stack.addWidget(art)
@@ -1461,6 +1746,14 @@ class MainWindow(QMainWindow):
             and len(self.view.g.groups[key]) > 1
         )
         stage = self.view.stages.get(key) if not reviewing else None
+        if key in self.board.nodes and not reviewing and not grouped and key not in self.view.topic_titles:
+            n = self.board.nodes[key]
+            topic = self.topics.get((n["agent"], n.get("thread")))
+            if topic and topic != (stage.title if stage else n["title"]):
+                subject = label(topic, "topic", True)
+                subject.setToolTip(topic)
+                layout.addWidget(subject)
+                layout.addSpacing(6)
         if stage:
             art.hide()
             title(stage.title)
@@ -1488,9 +1781,25 @@ class MainWindow(QMainWindow):
                 layout.addWidget(label("从这里分出了一条独立会话。", "sub", True))
             if "next" in kinds:
                 layout.addWidget(label("实线连接同一会话中相邻的完整问答。", "sub", True))
-            for name, item in zip(("起点", "终点"), key):
-                source = self.source_label(item) if len(self.view.g.groups[item]) == 1 else "合并节点"
-                field(name + " · " + source, self.view.board.title(item), "connect")
+            pairs = self.view.g.edge_pairs[key]
+            for index, pair in enumerate(pairs, 1):
+                note = self.board.edge_labels.get(pair, "")
+                caption = "编辑说明" if note else "添加说明"
+                if len(pairs) == 1:
+                    if note:
+                        field("连线说明", note, "edit")
+                    for name, item in zip(("起点", "终点"), pair):
+                        field(name + " · " + self.source_label(item),
+                              self.board.nodes[item]["title"], "connect")
+                    action(caption, lambda p=pair: self.edit_edge(p), "edit")
+                else:
+                    a, b = (self.board.nodes[k]["title"] for k in pair)
+                    field(f"原始连线 {index}", f"{a} → {b}", "connect")
+                    if note:
+                        layout.addWidget(label(note, "body", True))
+                    layout.addSpacing(8)
+                    layout.addWidget(button(caption, lambda p=pair: self.edit_edge(p),
+                                            "branch", glyph="edit"), 0, Qt.AlignLeft)
             action("断开连线", lambda: self.operate("cut", (key,)), "minus")
         elif key:
             members = [key] if reviewing else self.view.g.groups[key]
@@ -1507,6 +1816,8 @@ class MainWindow(QMainWindow):
                 )
                 layout.addSpacing(6)
             caption = self.board.nodes[key]["title"] if reviewing else self.board.title(key)
+            if not reviewing and len(members) == 1:
+                caption = self.view.topic_titles.get(key, caption)
             title(caption, key if len(members) == 1 else None)
             if len(members) > 1:
                 layout.addWidget(label(f"合并了 {len(members)} 个节点，双击选择要回到的原对话。", "sub", True))
@@ -1560,6 +1871,9 @@ class MainWindow(QMainWindow):
                     expand.hide()
                     state.addWidget(expand)
                 layout.addLayout(state)
+                layout.addSpacing(8)
+                layout.addWidget(button("交接上下文", lambda uid=k: self.transfer_context(uid),
+                                        "branch", "预览这条路径，交给其他 Agent 接着做", "branch"))
                 parent = self.board.origins.get(k)
                 if parent in self.board.nodes:
                     fork = self.board.relation(parent, k) == "fork"
@@ -1596,7 +1910,9 @@ class MainWindow(QMainWindow):
                         field("回答摘要" if n.get("turn") else "进展", n["summary"], "summary")
                 if n.get("next"):
                     field("下一步", n["next"], "next")
-                if tracked or (n["agent"] == CODEX and re.fullmatch(UUID, n.get("thread", ""))):
+                if (tracked and n["agent"] == DSH) or (
+                    n["agent"] == CODEX and re.fullmatch(UUID, n.get("thread", ""))
+                ):
                     if n["agent"] == DSH:
                         hint = deepseek_title(n["thread"])
                         layout.addSpacing(10)
@@ -1609,7 +1925,7 @@ class MainWindow(QMainWindow):
                                 )
                             )
                             layout.addSpacing(6)
-                        layout.addWidget(label("打开 DSH 后，请在应用中查找会话。", "small", True))
+                        layout.addWidget(label("自动定位会话需要在 DSH 启用 Attention 插件 0.2 或以上。", "small", True))
                         if hint:
                             layout.addWidget(
                                 button(
@@ -1618,7 +1934,7 @@ class MainWindow(QMainWindow):
                                     tip=hint,
                                 )
                             )
-                    text = "回到 Codex 会话" if n["agent"] == CODEX else "打开 DSH"
+                    text = "回到 Codex 会话" if n["agent"] == CODEX else "回到 DSH 会话"
                     fn = lambda uid=k: self.jump_to_turn(uid)
                     if grouped:
                         layout.addWidget(button(text, fn))
@@ -1658,7 +1974,7 @@ class MainWindow(QMainWindow):
         if self.pref:
             self.pref.setValue("notes/folder", self.note_dir)
             self.pref.sync()
-        self.select(self.selected)
+        self.inspect(self.selected)
         return True
 
     def new_note(self, key, selection=None):
@@ -1666,7 +1982,7 @@ class MainWindow(QMainWindow):
             fields = self.note_fields.get(key, [])
             selection = next(
                 (
-                    field.textCursor().selection().toPlainText()
+                    field.selected_source()
                     for field in sorted(fields, key=lambda f: not f.hasFocus())
                     if field.textCursor().hasSelection()
                 ),
@@ -1703,9 +2019,7 @@ class MainWindow(QMainWindow):
         folder = self.folders.get(self.name)
         if not folder and self.pref:
             folder = self.pref.value("workspace/" + self.name.encode().hex(), "")
-        return directory(folder) or project_folder(
-            self.links, self.name, skip=self.store.one_off_threads(self.name)
-        )
+        return directory(folder) or self.service.workspace(self.name)
 
     def show_workspaces(self):
         if self.launch:
@@ -1745,8 +2059,8 @@ class MainWindow(QMainWindow):
 
     def toggle_discovery(self):
         try:
-            if self.name in watches(self.store):
-                disable(self.store, self.name)
+            if self.name in self.service.watches():
+                self.service.unwatch(self.name)
                 self.refresh(False)
                 self.notice("已关闭自动发现，已接入的会话继续同步。")
                 return
@@ -1765,11 +2079,34 @@ class MainWindow(QMainWindow):
             box.exec_()
             if box.clickedButton() not in (today, now):
                 return
-            enable(self.store, self.name, folder, today=box.clickedButton() == today)
+            self.service.watch(self.name, folder, today=box.clickedButton() == today)
             self.refresh()
             self.notice("已开启自动发现 · " + str(folder))
         except (ValueError, OSError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "无法更改自动发现", str(exc))
+
+    def transfer_context(self, uid):
+        dialog = ContextDialog(self, uid)
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
+
+    def new_dsh_chat(self):
+        if self.launch:
+            return
+        try:
+            launch = self.service.prepare_chat(DSH, self.name)
+        except OSError:
+            self.notice("无法联系本机 DSH。请先启动 DeepSeek Harness 并启用 Attention 插件。")
+            return
+        if not QDesktopServices.openUrl(QUrl("dsh://open")):
+            launch.close()
+            self.notice("无法打开 DeepSeek Harness。请检查桌面应用是否已安装。")
+            return
+        self.wait_for_chat(launch)
+        self.notice("在 DSH 当前工作区新建，发送问题后回到这里确认接入。")
+        return True
 
     def new_chat(self, prompt="", *, choose_once=False):
         if self.launch:
@@ -1785,11 +2122,15 @@ class MainWindow(QMainWindow):
             folder = default or self.choose_folder()
         if not folder:
             return
+        return self.open_codex_chat(folder, prompt, one_off=choose_once and folder != default)
+
+    def open_codex_chat(self, folder, prompt, *, one_off=False):
+        if self.launch:
+            return
         try:
-            watch = self.watches.get(self.name)
-            launch = None
-            if not watch or folder != watch[0]:
-                launch = Launch(self.name, folder, one_off=choose_once and folder != default)
+            launch = self.service.prepare_chat(
+                CODEX, self.name, folder, one_off=one_off
+            )
             url = QUrl.fromEncoded(new_chat_url(folder, prompt).encode("ascii"))
             if not QDesktopServices.openUrl(url):
                 self.notice("无法打开 Codex。请检查桌面应用是否已安装。")
@@ -1799,18 +2140,27 @@ class MainWindow(QMainWindow):
             return
         if launch is None:
             self.notice("本项目已开启自动发现，在 Codex 发出问题后即可自动接入。")
-            return
-        self.launch = launch
+            return True
+        self.wait_for_chat(launch)
+        self.notice("仅查找所选工作区的新对话。确认接入后才在本看板跟踪。")
+        return True
+
+    def wait_for_chat(self, launch):
+        if not self.review.isHidden():
+            self.leave_review()
+        self.service.search = launch
+        self.dsh_chat_button.setEnabled(False)
         self.new_chat_button.setEnabled(False)
         self.workspace_button.setEnabled(False)
+        self.choices.setAccessibleName("本次新开的 " + launch.agent + " 会话")
         self.connect_bar.show()
         self.offer_launch({})
-        self.notice("仅查找所选工作区的新对话。确认接入后才在本看板跟踪。")
 
     def cancel_launch(self):
-        self.launch = None
+        self.service.cancel_search()
         self.connect_bar.hide()
         self.choices.clear()
+        self.dsh_chat_button.setEnabled(True)
         self.new_chat_button.setEnabled(True)
         self.workspace_button.setEnabled(True)
         self.notice()
@@ -1822,7 +2172,7 @@ class MainWindow(QMainWindow):
         selected = -1
         self.choices.clear()
         for tid, (path, caption) in found.items():
-            if (self.name, CODEX, tid) in self.links:
+            if (self.name, self.launch.agent, tid) in self.links:
                 continue
             self.choices.addItem(caption, (tid, path))
             if previous and previous[0] == tid:
@@ -1832,6 +2182,17 @@ class MainWindow(QMainWindow):
         self.confirm.setEnabled(self.choices.currentIndex() >= 0)
         self.choices.setVisible(bool(count))
         self.confirm.setVisible(bool(count))
+        if self.launch.agent == DSH:
+            hint = "等待 DSH 打开新会话…"
+            if self.launch.thread:
+                if (self.name, DSH, self.launch.thread) in self.links:
+                    self.cancel_launch()
+                    self.notice("这条 DSH 会话已在当前看板跟踪。")
+                    return
+                hint = "已打开 DSH 新会话" if count else "请在 DSH 发送问题，随后在此确认接入"
+            self.connect_hint.setText(hint)
+            self.connect_hint.setToolTip("只接入 DSH 本次打开的会话。若换了工作区，请用「接入对话」选择。")
+            return
         hint = "确认接入哪一条" if count > 1 else "发现新会话"
         hint = hint if count else "请在 Codex 发送问题，随后在此确认接入"
         folder = self.launch.folder
@@ -1848,14 +2209,8 @@ class MainWindow(QMainWindow):
             return
         tid, path = self.choices.currentData()
         try:
-            if (
-                self.launch.project != self.name
-                or self.launch.expired()
-                or tid in self.launch.known
-                or not matches(path, self.launch.folder, tid)
-            ):
-                raise ValueError("会话已变化，请通过「接入对话」重新选择。")
-            self.attach_session(self.name, path, one_off=self.launch.one_off)
+            one_off = self.service.validate_candidate(self.name, path, tid)
+            self.attach_session(self.name, path, one_off=one_off)
         except (OSError, ValueError, sqlite3.Error, TypeError, AttributeError) as exc:
             self.notice("接入失败 · " + str(exc))
 
@@ -1871,6 +2226,8 @@ class MainWindow(QMainWindow):
         if self.location:
             self.location.shutdown()
             self.location = None
+        if self.launch and not self.service.running:
+            self.cancel_launch()
         self.stop_workers()
         super().closeEvent(event)
 
@@ -1922,12 +2279,39 @@ class MainWindow(QMainWindow):
         except (ValueError, sqlite3.Error) as exc:
             self.failed(exc)
 
+    def edit_edge(self, pair):
+        project = self.name
+        old = self.board.edge_labels.get(pair, "")
+        text, ok = QInputDialog.getText(
+            self, "连线说明", "为什么从这里走到下一步？清空后确认可移除说明。", text=old
+        )
+        if not ok or text.strip() == old or self.name != project:
+            return
+        try:
+            # A sync may have added turns while the dialog was open.
+            board, rev = self.store.load(project)
+            if board.edge_labels.get(pair, "") != old:
+                raise ValueError("这条说明已在其他窗口更新，请核对后再编辑。")
+            board.set_edge_label(pair, text)
+            self.revision = self.store.save(project, board, rev)
+            self.board = board
+            owner = board.owner()
+            a, b = (owner[k] for k in pair)
+            self.show_board((a, b) if a != b else a)
+            self.notice("已保存连线说明。" if text.strip() else "已移除连线说明。")
+        except (ValueError, sqlite3.Error) as exc:
+            self.failed(exc)
+
     def edit(self, key):
         old = self.board.nodes[key]
-        dlg = EditNode(self, old, "编辑节点")
+        shown = self.view.topic_titles.get(key, old["title"])
+        dlg = EditNode(self, dict(old, title=shown), "编辑节点")
         while dlg.exec_() == QDialog.Accepted:
             try:
-                _, uid, data, _ = normalize(dict(old, project=self.name, **dlg.values()))
+                values = dlg.values()
+                if values["title"] == shown:
+                    values["title"] = old["title"]
+                _, uid, data, _ = normalize(dict(old, project=self.name, **values))
             except ValueError as exc:
                 QMessageBox.warning(self, "请检查输入", str(exc))
                 continue
@@ -2062,14 +2446,34 @@ def application():
 
 
 def run(store, *, review=False, latest=False):
+    from .desktop_host import DesktopHost, DesktopInstance
+
     app = application()
-    seed(store)
-    window = MainWindow(store)
-    available = app.primaryScreen().availableGeometry()
-    window.resize(min(1250, available.width() - 44), min(816, available.height() - 72))
-    window.show()
-    if review:
-        window.show_review()
-    if latest:
-        window.jump_latest()
-    return app.exec_()
+    instance = DesktopInstance(store.path)
+    mode = "review" if review else "latest" if latest else "open"
+    try:
+        if not instance.acquire(mode):
+            return 0
+    except OSError as exc:
+        QMessageBox.warning(None, "Attention", str(exc))
+        return 1
+    service = WorkService(store)
+    host = None
+    try:
+        seed(store)
+        service.start()
+        window = MainWindow(service)
+        available = app.primaryScreen().availableGeometry()
+        window.resize(min(1250, available.width() - 44), min(816, available.height() - 72))
+        host = DesktopHost(app, window)
+        instance.restore = host.restore
+        host.restore(mode)
+        if not host.tray:
+            window.notice("系统托盘不可用，关闭最后一个窗口将退出 Attention。")
+        return app.exec_()
+    finally:
+        if host:
+            host.shutdown()
+        else:
+            service.shutdown()
+        instance.close()

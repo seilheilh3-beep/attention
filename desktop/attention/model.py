@@ -18,6 +18,12 @@ def unique(items):
     return list(dict.fromkeys(items))
 
 
+def clean_edge_label(text):
+    if not isinstance(text, str) or "\x00" in text:
+        raise ValueError("连线说明应为文本")
+    return " ".join(text.strip().splitlines())
+
+
 RELATIONS = {
     "next": "会话延续",
     "fork": "原生分叉",
@@ -32,6 +38,8 @@ class Board:
     merges: list = field(default_factory=list)
     cuts: list = field(default_factory=list)
     folded: list = field(default_factory=list)
+    # Raw directed pairs stay stable across grouping and temporary cuts.
+    edge_labels: dict = field(default_factory=dict)
 
     def __post_init__(self):
         # Log provenance is independent of edits, snapshots and undo.
@@ -40,19 +48,35 @@ class Board:
     def relation(self, start, end):
         if self.origins.get(end) != start:
             return "idea"
+        if self.nodes[start]["agent"] != self.nodes[end]["agent"]:
+            return "idea"
         return (
             "next" if self.nodes[start].get("thread") == self.nodes[end].get("thread") else "fork"
         )
 
     def dump(self):
-        return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
+        fields = asdict(self)
+        labels = fields.pop("edge_labels")
+        if labels:
+            fields["edge_labels"] = [[a, b, text] for (a, b), text in labels.items()]
+        return json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
     def load(cls, raw):
         fields = json.loads(raw)
         fields["edges"] = [tuple(e) for e in fields["edges"]]
         fields["cuts"] = [[tuple(e) for e in batch] for batch in fields["cuts"]]
+        fields["edge_labels"] = {(a, b): text for a, b, text in fields.get("edge_labels", [])}
         return cls(**fields)
+
+    def set_edge_label(self, pair, text):
+        if pair not in self.edges:
+            raise ValueError("连线不存在")
+        text = clean_edge_label(text)
+        if text:
+            self.edge_labels[pair] = text
+        else:
+            self.edge_labels.pop(pair, None)
 
     def groups(self):
         groups = {k: [k] for k in self.nodes}
@@ -135,15 +159,30 @@ class Board:
         if new[0] == new[1] or not set(new) <= self.groups().keys():
             raise ValueError("不能连向自身")
         bundles = self.bundles()
-        old = bundles[pair]
+        old = bundles.get(pair)
+        if not old:
+            raise ValueError("连线不存在")
+        links = [
+            (a if new[0] == pair[0] else new[0], b if new[1] == pair[1] else new[1])
+            for a, b in old
+        ]
+        # Validate every move before changing the graph, including cut destinations.
+        labels = self.edge_labels.copy()
+        for source, target in zip(old, links):
+            text = labels.pop(source, None)
+            if not text:
+                continue
+            if new in bundles and target not in bundles[new]:
+                if len(bundles[new]) != 1:
+                    raise ValueError("目标包含多条连线，请先拆开节点再改接。")
+                target = bundles[new][0]
+            if target in labels and labels[target] != text:
+                raise ValueError("两条连线的说明不同，请先编辑说明再改接。")
+            labels[target] = text
+        self.edge_labels = labels
         self.edges = [e for e in self.edges if e not in old]
         if new not in bundles:
-            self._restore(
-                [
-                    (a if new[0] == pair[0] else new[0], b if new[1] == pair[1] else new[1])
-                    for a, b in old
-                ]
-            )
+            self._restore(links)
 
     def fold(self, key):
         if key in self.folded:
@@ -188,7 +227,8 @@ class Graph:
         self.parents = defaultdict(list)
         self.returns = []
         self.relations = {}
-        for (a, b), pairs in board.bundles().items():
+        self.edge_pairs = board.bundles()
+        for (a, b), pairs in self.edge_pairs.items():
             self.relations[a, b] = unique(board.relation(*pair) for pair in pairs)
             if a in self.reach([b], set()):
                 self.returns.append((a, b))

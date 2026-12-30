@@ -1,9 +1,11 @@
 """One SQLite transaction per batch. GUI and CLI share revision-checked writes."""
 import os
 import sqlite3
+import time
+from hashlib import sha256
 from collections import defaultdict
 from pathlib import Path
-from .model import Board, unique
+from .model import Board, clean_edge_label, unique
 from .adapters import normalize, value
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +58,49 @@ class Store:
                 "project TEXT, child TEXT, source TEXT, turn TEXT, at_seq INTEGER, "
                 "PRIMARY KEY(project,child))"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS context_links("
+                "project TEXT, agent TEXT, fingerprint BLOB, source TEXT, created REAL, "
+                "PRIMARY KEY(project,agent,fingerprint))"
+            )
+
+    @staticmethod
+    def _fingerprint(text):
+        return sha256(text.strip().replace("\r\n", "\n").encode("utf-8")).digest()
+
+    def expect_context(self, project, agent, source, text):
+        """One-use match for a new thread. Never keep a second copy of the draft."""
+        now = time.time()
+        with self.conn:
+            self.conn.execute("DELETE FROM context_links WHERE created < ?", (now - 86400,))
+            key = project, agent, self._fingerprint(text)
+            if source is None:
+                self.conn.execute(
+                    "DELETE FROM context_links WHERE project=? AND agent=? AND fingerprint=?", key
+                )
+                return False
+            # Never guess between identical drafts issued from different nodes.
+            self.conn.execute(
+                "INSERT INTO context_links VALUES(?,?,?,?,?) "
+                "ON CONFLICT(project,agent,fingerprint) DO UPDATE SET "
+                "source=CASE WHEN source=excluded.source THEN source END, created=excluded.created",
+                (*key, source, now),
+            )
+            return self.conn.execute(
+                "SELECT source FROM context_links WHERE project=? AND agent=? AND fingerprint=?", key
+            ).fetchone()[0] == source
+
+    def _context_parent(self, project, agent, question, modified):
+        key = project, agent, self._fingerprint(question)
+        row = self.conn.execute(
+            "SELECT source FROM context_links WHERE project=? AND agent=? AND fingerprint=? "
+            "AND created BETWEEN ? AND ?", (*key, time.time() - 86400, modified)
+        ).fetchone()
+        if row:
+            self.conn.execute(
+                "DELETE FROM context_links WHERE project=? AND agent=? AND fingerprint=?", key
+            )
+            return row[0]
 
     def one_off_threads(self, project):
         """An individually chosen conversation must not change the default workspace."""
@@ -170,12 +215,20 @@ class Store:
                     "UPDATE projects SET pos=?, rev=rev+1 WHERE name=?", (pos + delta, project)
                 )
 
-    def ingest(self, records, *, reveal=False, insert_only=False, notify=False, source_rows=()):
+    def ingest(self, records, *, reveal=False, insert_only=False, notify=False, source_rows=(),
+               first_question=None):
         """New nodes set parents once. Later agent updates never erase manual links."""
         batches = defaultdict(list)
         for record in records:
             name, uid, fields, parents = normalize(record)
-            batches[name].append((uid, fields, parents))
+            labels = {}
+            for parent, ref in zip(parents, record.get("parents", [])):
+                if isinstance(ref, dict) and "label" in ref:
+                    text = clean_edge_label(ref["label"])
+                    pair = (parent, uid)
+                    if text and labels.setdefault(pair, text) != text:
+                        raise ValueError("同一条连线有多条不同的说明")
+            batches[name].append((uid, fields, parents, labels))
         if not batches and not source_rows:
             raise ValueError("没有可以导入的节点")
         with self.conn:
@@ -184,16 +237,22 @@ class Store:
             for name, batch in batches.items():
                 board, rev = self.load(name) if name in existing else (Board(), 0)
                 links = []
-                for uid, data, parents in batch:
+                for uid, data, parents, labels in batch:
                     if insert_only and uid in board.nodes:
                         continue
                     if uid not in board.nodes:
                         if not data.get("title"):
                             raise ValueError(f"新节点 {uid} 缺少 title")
+                        if first_question and uid == first_question[0] and not parents:
+                            source = self._context_parent(name, data["agent"], *first_question[1:])
+                            if source in board.nodes:
+                                parents = [source]
+                                labels[source, uid] = "上下文交接"
                         board.nodes[uid] = dict(
                             status="review", quote="", summary="", next="", url=""
                         )
                         links.extend((p, uid) for p in parents)
+                        board.edge_labels.update(labels)
                         if notify and data.get("turn"):
                             self.conn.execute(
                                 "INSERT OR IGNORE INTO unread_turns(project,node) VALUES(?,?)",
@@ -228,7 +287,10 @@ class Store:
         parents = defaultdict(list)
         for a, b in board.edges:
             n = board.nodes[a]
-            parents[b].append({"agent": n["agent"], "id": n["id"]})
+            ref = {"agent": n["agent"], "id": n["id"]}
+            if (a, b) in board.edge_labels:
+                ref["label"] = board.edge_labels[a, b]
+            parents[b].append(ref)
         return [
             dict(version=1, project=name, **n, parents=parents[k]) for k, n in board.nodes.items()
         ]

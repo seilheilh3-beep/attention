@@ -1,10 +1,9 @@
 """Local session selection and background polling for the optional Qt host."""
-import json
 import re
 import sys
 from datetime import datetime
 
-from PyQt5.QtCore import Qt, QThread, QSize, QEvent, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, QSize, QEvent, QTimer, QMimeData, pyqtSignal
 from PyQt5.QtGui import (
     QTextDocument,
     QTextOption,
@@ -15,6 +14,7 @@ from PyQt5.QtGui import (
     QColor,
 )
 from .theme import ui
+from . import formulas
 from PyQt5.QtWidgets import (
     QApplication,
     QScrollArea,
@@ -27,15 +27,14 @@ from PyQt5.QtWidgets import (
     QListWidgetItem,
     QLineEdit,
     QPushButton,
-    QPlainTextEdit,
     QTextBrowser,
     QSizePolicy,
     QFrame,
 )
 
-from .native import CODEX, DSH, UUID, discover, root, read_turns
-from .follow import sync_all, locate
-from .store import Store
+from .native import CODEX, DSH, UUID, discover, log_agents, read_turns
+from .follow import locate
+from .handoff import codex_titles, deepseek_title
 from .notes import question_text, transcript
 
 
@@ -82,59 +81,14 @@ class ForkDSH(QThread):
 
 
 class Poll(QThread):
-    def __init__(self, path, launch=None, discovery=None, activity=None):
+    """Optional one-shot adapter for callers without a running monitor."""
+
+    def __init__(self, service):
         super().__init__()
-        self.path = path
-        self.result = ({}, [])
-        self.launch = launch
-        self.discovery = discovery
-        self.activity = dict(activity or {})
-        self.found = None
+        self.service = service
 
     def run(self):
-        try:
-            store = Store(self.path)
-            try:
-                self.result = sync_all(store, self.discovery, activity=self.activity)
-            finally:
-                store.close()
-            if self.launch:
-                found = self.launch.candidates()
-                titles = codex_titles() if found else {}
-                self.found = {}
-                for tid, path in found.items():
-                    name = " ".join(str(titles.get(tid) or "新对话").split())
-                    suffix = datetime.fromtimestamp(path.stat().st_mtime).strftime("%H:%M")
-                    caption = f"{suffix}  ·  {name[:24]}  ·  {tid[-6:]}"
-                    self.found[tid] = (path, caption)
-        except Exception as exc:
-            self.result[1].append(str(exc))
-
-
-def codex_titles():
-    titles = {}
-    try:
-        with (root(CODEX).parent / "session_index.jsonl").open("rb") as lines:
-            for line in lines:
-                try:
-                    entry = json.loads(line)
-                    titles[entry["id"]] = entry["thread_name"]
-                except (ValueError, KeyError, TypeError):
-                    continue
-    except OSError:
-        pass
-    return titles
-
-
-def deepseek_title(thread):
-    if not re.fullmatch("session-" + UUID, thread):
-        return ""
-    cache = root(DSH).parent / "storages/session_projcache/sessions" / (thread + ".json")
-    try:
-        title = json.loads(cache.read_bytes())["record"]["rows"]["title"]["val"]
-        return title if isinstance(title, str) else ""
-    except (OSError, ValueError, KeyError, TypeError):
-        return ""
+        self.service.sync()
 
 
 class Picker(QDialog):
@@ -147,7 +101,7 @@ class Picker(QDialog):
         col.setSpacing(12)
         top = QHBoxLayout()
         self.agent = combo()
-        self.agent.addItems([CODEX, DSH])
+        self.agent.addItems(log_agents())
         top.addWidget(self.agent)
         self.search = QLineEdit()
         self.search.setPlaceholderText("查找标题、日期或会话 ID")
@@ -268,14 +222,17 @@ class ReadTurns(QThread):
 class TurnText(QTextBrowser):
     """A selectable, wrapping document that scrolls with the inspector."""
 
-    def __init__(self, tone=None):
+    def __init__(self, tone=None, *, expanded=False):
         super().__init__()
+        self.expanded = expanded
+        self.widest_math = 0
+        self.math_width = 0
         self.setFrameShape(QFrame.NoFrame)
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if expanded else Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding if expanded else QSizePolicy.Fixed)
         self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.setStyleSheet(
             "QTextBrowser {border:0; color:"
@@ -293,12 +250,38 @@ class TurnText(QTextBrowser):
         return None
 
     def fit(self, *_):
+        if self.expanded:
+            return
         bar = self.horizontalScrollBar()
         extra = bar.sizeHint().height() if bar.maximum() > 0 else 0
         self.setFixedHeight(max(26, round(self.document().size().height()) + extra + 6))
 
+    def selected_source(self):
+        return formulas.selected_source(self.textCursor())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_math()
+
+    def fit_math(self):
+        width = self.viewport().width()
+        if self.widest_math and self.math_width != width:
+            former = self.math_width
+            self.math_width = width
+            if min(width, former or width) < self.widest_math + 6:
+                formulas.fit_width(self.document(), width)
+
+    def createMimeDataFromSelection(self):
+        if "\ufffc" not in self.textCursor().selectedText():
+            return super().createMimeDataFromSelection()
+        data = QMimeData()
+        data.setText(self.selected_source())
+        return data
+
     def display(self, text, markdown=False):
         doc = self.document()
+        self.widest_math = self.math_width = 0
+        text, pending = formulas.protect(text)
         if markdown:
             flags = QTextDocument.MarkdownFeatures(
                 QTextDocument.MarkdownDialectGitHub | QTextDocument.MarkdownNoHTML
@@ -317,6 +300,7 @@ class TurnText(QTextBrowser):
             self.setPlainText(text)
         cursor = QTextCursor(doc)
         cursor.beginEditBlock()
+        self.widest_math = formulas.restore(doc, pending, ui.text)
         spacing = QTextBlockFormat()
         spacing.setLineHeight(133, QTextBlockFormat.ProportionalHeight)
         spacing.setBottomMargin(5)
@@ -349,6 +333,7 @@ class TurnText(QTextBrowser):
                 cursor.setPosition(start + length, QTextCursor.KeepAnchor)
                 cursor.mergeCharFormat(style)
         cursor.endEditBlock()
+        self.fit_math()
         self.fit()
 
     def wheelEvent(self, event):
@@ -376,6 +361,9 @@ class TurnLocation(QDialog):
             | Qt.WindowCloseButtonHint,
         )
         self.host = parent
+        self.navigation = None
+        self.navigation_timer = QTimer(self)
+        self.navigation_timer.timeout.connect(self.check_navigation)
         self.setAttribute(Qt.WA_QuitOnClose, True)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -518,7 +506,29 @@ class TurnLocation(QDialog):
         self.heading.setToolTip(text + "\n双击标题返回大窗")
         self.setWindowTitle("Attention · " + self.origin[1] + " · " + text)
 
-    def present(self, origin, path, node, opened):
+    def end_navigation(self):
+        self.navigation_timer.stop()
+        if self.navigation:
+            self.navigation.close()
+            self.navigation = None
+
+    def check_navigation(self):
+        status = self.navigation.status()
+        if status is None:
+            return
+        self.end_navigation()
+        self.dsh_hint = "已定位 DSH 会话，本轮原文见上方。" if status else "未确认跳转。请启用新版 Attention 插件并重启 DSH。"
+        self.hint.setText(self.dsh_hint)
+
+    def present(self, origin, path, node, opened, navigation=None):
+        self.end_navigation()
+        self.navigation = navigation
+        self.dsh_hint = "无法自动定位，请在 DSH 查找会话。"
+        if navigation and opened:
+            self.dsh_hint = "正在定位 DSH 会话…"
+            self.navigation_timer.start(300)
+        elif navigation:
+            self.end_navigation()
         self.origin, self.path = origin, path
         self.node, self.opened = node, opened
         self.turns = {}
@@ -608,7 +618,7 @@ class TurnLocation(QDialog):
         elif agent == CODEX:
             self.hint.setText("在 Codex 按 Ctrl+F，粘贴定位词。")
         elif agent == DSH:
-            self.hint.setText("请在 DeepSeek Harness 中选择原会话。")
+            self.hint.setText(self.dsh_hint)
         else:
             self.hint.setText("已请求打开来源。")
         if self.current:
@@ -620,6 +630,7 @@ class TurnLocation(QDialog):
             self.hint.setText("已复制。在原会话按 Ctrl+F，再按 Ctrl+V。")
 
     def stop_reading(self):
+        self.end_navigation()
         self.request = None
         if self.reader:
             self.reader.requestInterruption()
@@ -636,19 +647,31 @@ def show_original(window, agent, turn, note=None):
     dlg.setWindowTitle(agent + " · 本轮原文")
     dlg.resize(680, 530)
     col = QVBoxLayout(dlg)
-    body = QPlainTextEdit()
-    body.setReadOnly(True)
-    body.setPlainText(
-        "你的要求\n\n" + question_text(turn.question) + "\n\n" + agent + " 的回答\n\n" + turn.answer
-    )
+    body = TurnText(expanded=True)
+    prompt = question_text(turn.question)
+    answer = agent + " 的回答\n\n" + turn.answer
+
+    def render(raw):
+        if raw:
+            body.setPlainText("你的要求\n\n" + prompt + "\n\n" + answer)
+        else:
+            body.display("### 你的要求\n\n" + prompt + "\n\n### " + answer, markdown=True)
+        body.moveCursor(QTextCursor.Start)
+
+    render(False)
     col.addWidget(body)
     actions = QHBoxLayout()
+    source = QPushButton("查看源码")
+    source.setCheckable(True)
+    source.toggled.connect(render)
+    source.toggled.connect(lambda raw: source.setText("返回排版" if raw else "查看源码"))
+    actions.addWidget(source)
     actions.addStretch()
     if note:
         add = QPushButton("新增笔记")
 
         def take_note():
-            selected = body.textCursor().selection().toPlainText()
+            selected = body.selected_source()
             dlg.accept()
             note(selected)
 

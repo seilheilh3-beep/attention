@@ -45,8 +45,10 @@ def build():
             "--windowed", "--onedir", "--log-level", "WARN", "--name", APP,
             "--distpath", str(out), "--workpath", "build/windows", "--specpath", "build",
             "--icon", str(ROOT / "Attention.ico"),
+            "--additional-hooks-dir", str(ROOT / "hooks"),
         ]
         for asset in ("Attention.ico", "examples/harness.jsonl", "examples/chat.json",
+                      "attention/mathjax/tex-svg.js.gz", "attention/mathjax/LICENSE",
                       "examples/turns.jsonl", "examples/incoming.jsonl",
                       "attention/dsh/bridge.mjs", "attention/dsh/fork.patch.yml"):
             command += ["--add-data", f"{ROOT / asset}:{Path(asset).parent}"]

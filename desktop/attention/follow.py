@@ -1,14 +1,25 @@
 """Remember chosen local sources separately from the graph and its undo history."""
 from pathlib import Path
+from typing import NamedTuple
 import json
 import re
 import sqlite3
 
 from .native import CODEX, DSH, UUID, identify, read_turns, root, stream, header, events
 from .handoff import log_ids
-from attention_core import node
-from .discovery import Discovery
+from attention_core import node, node_key
+from .discovery import Discovery, fork_parent
 from .dsh import CommandForks
+
+
+class Activity(NamedTuple):
+    """In memory only. A pending prompt must never become a completed graph node."""
+    stamp: str
+    waiting: bool
+    anchor: str | None
+    branch: bool
+    question: str
+    modified: float
 
 
 _CHECKPOINTS = (
@@ -82,7 +93,7 @@ def reconnect(store, project, uid):
             summary=record["title"],
         )
     )
-    if uid != CODEX + ":" + reference["id"]:
+    if uid != node_key(CODEX, reference["id"]):
         raise ValueError("节点和原始轮次的编号不一致，未更改跟踪。")
     sessions = root(CODEX).resolve(strict=True)
     files = [
@@ -172,18 +183,8 @@ def fork_history(store, key, path):
     if header(first)[:2] != (agent, thread):
         raise ValueError("原文件的会话标识已改变。")
     info = json.loads(first)["payload"]
-    parent = info.get("forked_from_id")
-    if (
-        not isinstance(parent, str)
-        or not re.fullmatch(UUID, parent)
-        or parent == thread
-        or info.get("id") != thread
-        or info.get("parent_thread_id")
-        or info.get("agent_role")
-        or info.get("subagent_history_start_ordinal") is not None
-        or isinstance(info.get("source"), dict)
-        or info.get("thread_source") not in (None, "user")
-    ):
+    parent = fork_parent(info, thread)
+    if not parent:
         return {}, None
     parent_path = sources(store, project).get((project, agent, parent))
     if not parent_path:
@@ -250,6 +251,7 @@ def sync(store, key, *, activity=None, notify=True):
     waiting = bool(previous and not offset)
     batch = []
     source_rows = []
+    first_question = None
     prefix, parent = ({}, indexed) if indexed else fork_history(store, key, path)
     copied = None
     # DSH restarts turn numbering from the cut. The child's D and parent's C
@@ -267,7 +269,11 @@ def sync(store, key, *, activity=None, notify=True):
 
     def track_activity(unanswered):
         if activity is not None:
-            activity[key] = (now, unanswered)
+            anchor = (copied or parent) if not previous else parent
+            activity[key] = Activity(
+                now, bool(unanswered), anchor, bool(anchor and not previous),
+                unanswered if isinstance(unanswered, str) else "", stat.st_mtime,
+            )
 
     commands = CommandForks() if agent == DSH else None
     for turn, checkpoint in read_turns(
@@ -275,7 +281,7 @@ def sync(store, key, *, activity=None, notify=True):
         agent,
         thread,
         offset,
-        on_tail=track_activity,
+        on_pending=track_activity,
         on_event=commands.observe if commands else None,
     ):
         if inherited is not None:
@@ -295,7 +301,9 @@ def sync(store, key, *, activity=None, notify=True):
             prefix = {}
         offset = checkpoint
         record = turn.record(project, agent, thread, None)
-        uid = agent + ":" + record["id"]
+        uid = node_key(agent, record["id"])
+        if not previous and not parent and not source_rows:
+            first_question = (uid, turn.question, stat.st_mtime)
         if parent:
             record["parents"] = [dict(agent=agent, id=parent.split(":", 1)[1])]
         source_rows.append((*key, turn.number, uid, parent, turn.ordinal))
@@ -311,11 +319,11 @@ def sync(store, key, *, activity=None, notify=True):
     if batch and project in store.projects():
         # Reattaching a stopped stream replays the file. Count only new turns.
         board, _ = store.load(project)
-        batch = [r for r in batch if agent + ":" + r["id"] not in board.nodes]
+        batch = [r for r in batch if node_key(agent, r["id"]) not in board.nodes]
         if (
             batch
             and batch[0]["parents"]
-            and agent + ":" + batch[0]["parents"][0]["id"] not in board.nodes
+            and node_key(agent, batch[0]["parents"][0]["id"]) not in board.nodes
         ):
             # An explicit graph undo can remove the most recent imported node.
             tail = next(
@@ -328,7 +336,8 @@ def sync(store, key, *, activity=None, notify=True):
             )
             batch[0]["parents"] = [dict(agent=agent, id=tail["id"])] if tail else []
     if batch or source_rows:
-        store.ingest(batch, insert_only=True, notify=notify, source_rows=source_rows)
+        store.ingest(batch, insert_only=True, notify=notify, source_rows=source_rows,
+                     first_question=first_question)
     if commands and commands.receipts:
         # A stopped child keeps its receipt. Never resume it on a replay.
         known = {

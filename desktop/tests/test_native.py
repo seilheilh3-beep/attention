@@ -102,6 +102,66 @@ class Native(unittest.TestCase):
         self.store = Store(self.db)
         self.addCleanup(self.store.close)
 
+    def test_unregistered_log_does_not_default_to_dsh(self):
+        from attention import native
+
+        with self.assertRaises(ValueError):
+            native.discover("Unknown")
+        with self.assertRaises(ValueError):
+            list(native.completed(dsh(1), "Unknown"))
+        with patch.dict(native._readers):
+            native.register_log("Ambiguous", native._readers[DSH])
+            with self.assertRaises(ValueError):
+                native.header(json.dumps(HEAD))
+
+    def test_third_agent_reuses_follow_without_inheriting_native_actions(self):
+        from attention import native
+        from attention.session_ui import Picker
+        from attention.window import Combo, MainWindow, QPushButton
+
+        def identify(obj):
+            if obj.get("format") == "sample":
+                return obj["chat"], ""
+
+        def decode(events):
+            for event in events:
+                yield native.Turn(event["id"], event["question"], event["reply"])
+
+        path = self.home / "sample.jsonl"
+        row = dict(id="1", question="开始吗？", reply="第一步。")
+        path.write_bytes(encode([dict(format="sample", chat=THREAD), row]))
+        with patch.dict(native._readers):
+            reader = native.LogReader(lambda: self.home, "sample.jsonl", identify, decode)
+            native.register_log("Sample", reader)
+            with self.assertRaises(ValueError):
+                native.register_log("Sample", reader)
+            follow(self.store, "P", self.src)
+            key, added = follow(self.store, "P", path)
+            self.assertEqual((key, added), (("P", "Sample", THREAD), 1))
+            with path.open("ab") as log:
+                log.write(encode([dict(row, id="2", reply="第二步。")]))
+            self.assertEqual(sync(self.store, key), 1)
+            self.assertEqual(sync(self.store, key), 0)
+            w = MainWindow(self.store)
+            self.addCleanup(w.close)
+            w.timer.stop()
+            picker = Picker(w, Combo)
+            picker.agent.setCurrentText("Sample")
+            self.assertEqual(picker.list.count(), 1)
+            picker.close()
+            first, second = ["Sample:" + THREAD + "#" + n for n in ("1", "2")]
+            self.assertEqual(len(w.board.nodes), 3)
+            self.assertEqual(w.board.edges, [(first, second)])
+            self.assertEqual(w.board.relation(first, second), "next")
+            self.assertEqual(w.unread, [second])
+            w.select(second)
+            self.assertFalse(any("回到 DSH" in b.text() for b in w.findChildren(QPushButton)))
+            with patch("attention.window.QDesktopServices.openUrl") as launch:
+                w.jump_to_turn(second)
+                launch.assert_not_called()
+                self.assertEqual(w.location.origin, key)
+            w.close()
+
     def test_reconnect_single_existing_exec_stream_preserves_old_board(self):
         logdir = self.home / "sessions"
         logdir.mkdir()

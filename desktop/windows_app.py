@@ -23,6 +23,12 @@ def smoke():
         app.processEvents()
         if not window.board.nodes or window.grab().isNull():
             raise RuntimeError("The example board did not render")
+        from attention.session_ui import TurnText
+        sample = TurnText()
+        sample.display(r"$\frac{1}{2}$", markdown=True)
+        if "\ufffc" not in sample.toPlainText():
+            raise RuntimeError("The bundled formula renderer did not load")
+        sample.close()
         window.close()
     finally:
         store.close()

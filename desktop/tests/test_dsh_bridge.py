@@ -50,6 +50,55 @@ class BridgeTests(unittest.TestCase):
         self.parent = self.sessions / "workspace" / PARENT / "session.v4.jsonl"
         self.child = self.sessions / "workspace" / CHILD / "session.v4.jsonl"
 
+    def test_navigation_requires_the_matching_local_log_and_expires(self):
+        write_log(self.parent, "A")
+        outside = self.home / PARENT / self.parent.name
+        write_log(outside, "A")
+        with self.assertRaises(ValueError):
+            dsh.Navigation(outside, PARENT)
+        with self.assertRaises(ValueError):
+            dsh.Navigation(self.parent, CHILD)
+        request = dsh.Navigation(self.parent, PARENT)
+        self.assertIsNone(request.status())
+        with patch.object(dsh.time, "time", return_value=request.expires / 1000 + 1):
+            self.assertIs(request.status(), False)
+        request.close()
+        self.assertFalse(request.path.exists())
+
+    def test_jump_by_id_not_title_and_wait_for_matching_ack(self):
+        from attention.window import application, QApplication, MainWindow
+
+        app = QApplication.instance() or application()
+        for path in (self.parent, self.child):
+            write_log(path, "AB")
+            follow(self.store, "P", path)
+        window = MainWindow(self.store)
+        self.addCleanup(window.close)
+        window.timer.stop()
+        window.show()
+        with patch("attention.window.QDesktopServices.openUrl", return_value=True):
+            window.jump_to_node(f"{DSH}:{PARENT}#1")
+            card = window.location
+            old = card.navigation
+            window.jump_to_node(f"{DSH}:{CHILD}#2")
+            current = card.navigation
+            old.close()
+            message = json.loads(current.path.read_text("ascii"))
+            self.assertEqual(set(message), {"sessionId", "token", "expires"})
+            self.assertEqual(message["sessionId"], CHILD)
+            self.assertNotEqual(old.token, message["token"])
+            current.ack.write_text(old.token, "ascii")
+            card.check_navigation()
+            self.assertIs(card.navigation, current)
+            current.ack.write_text(current.token, "ascii")
+            card.check_navigation()
+            self.assertIsNone(card.navigation)
+            self.assertIn("已定位", card.hint.text())
+            self.assertFalse(current.path.exists())
+            self.assertFalse(current.ack.exists())
+            window.return_from_location()
+            app.processEvents()
+
     def test_reject_missing_turn_and_nonlocal_source(self):
         write_log(self.parent, "ABC")
         copy = self.home / PARENT / self.parent.name

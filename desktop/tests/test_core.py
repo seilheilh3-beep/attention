@@ -11,6 +11,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CoreTests(unittest.TestCase):
+    def test_same_ids_in_three_agents_do_not_share_history(self):
+        common = dict(project="P", thread="shared#room", turn="1#%", summary="起点")
+        first = dict(common, agent="A")
+        second = dict(common, agent="B")
+        sent = []
+
+        def worker(prompt, source):
+            sent.append((prompt, source))
+            return dict(thread=common["thread"], turn=common["turn"], answer="已整理。")
+
+        third, _ = ask(worker, "P", "C", "整理", parents=[first, second])
+        graph = outline([third, first, second])
+        self.assertEqual(sent, [("整理", None)])
+        self.assertEqual(len(graph["nodes"]), 3)
+        self.assertEqual(len(graph["roots"]), 2)
+        self.assertEqual(graph["edges"], [[root, "C:shared#room#1%23%25"] for root in graph["roots"]])
+
+    def test_core_dependency_boundary(self):
+        # Also catch imports of storage, network or host-specific modules in functions.
+        import ast
+
+        tree = ast.parse((ROOT / "attention_core.py").read_text(encoding="utf-8"))
+        modules = set()
+        for stmt in ast.walk(tree):
+            if isinstance(stmt, ast.Import):
+                modules.update(name.name for name in stmt.names)
+            elif isinstance(stmt, ast.ImportFrom):
+                modules.add("." * stmt.level + (stmt.module or ""))
+        roots = {name.partition(".")[0] for name in modules}
+        self.assertFalse(roots - sys.stdlib_module_names, modules)
+        self.assertFalse(roots & {"sqlite3", "socket", "http", "tkinter"}, modules)
+
     def test_caller_supplies_transport(self):
         def answer(prompt, source):
             self.assertEqual(prompt, "还有什么？")

@@ -1,7 +1,7 @@
 """Adapters translate external data to the same v1 node record. No Qt imports."""
 import json
 from urllib.parse import urlparse
-from attention_core import node, summarize
+from attention_core import node, node_key as key, summarize
 from .model import STATUS
 
 
@@ -91,13 +91,6 @@ def value(s, name, required=True):
     if not isinstance(s, str) or (required and not s.strip()) or "\x00" in s:
         raise ValueError(f"{name} 应为{'非空' if required else ''}文本")
     return s.strip()
-
-
-def key(agent, node_id):
-    agent = value(agent, "agent")
-    if ":" in agent:
-        raise ValueError("agent 名不能包含半角冒号")
-    return agent + ":" + value(node_id, "id")
 
 
 def normalize(record):

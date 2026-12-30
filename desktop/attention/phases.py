@@ -112,7 +112,7 @@ def phases(board, graph, unread=(), labels=None):
     for keys in threads.values():
         protect.update(keys[-3:])
     for pair, kinds in graph.relations.items():
-        if kinds != ["next"] or pair in graph.returns:
+        if kinds != ["next"] or pair in graph.returns or pair in board.edge_labels:
             protect.update(pair)
     for k in graph.visible:
         if len(graph.groups[k]) > 1 or len(graph.parents[k]) != 1 or len(graph.children[k]) != 1:

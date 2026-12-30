@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Attention · Conversation forks",
-    "description": "List completed turns with /attention and branch after a turn with /attention fork 2. Works with or without the local Attention board."
+    "description": "Start a new DSH chat or reopen a session from the Attention board. List completed turns with /attention and branch after a turn with /attention fork 2."
   }
 }

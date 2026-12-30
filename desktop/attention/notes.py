@@ -5,12 +5,16 @@ from pathlib import Path
 import re
 
 from .native import CODEX, UUID
+from .math_text import math_spans
+
+
+def _escaped(text):
+    # Imported text is a quotation, never an image, HTML tag or live link.
+    return re.sub(r"([\\`*_[\]<>|~])", r"\\\1", text)
 
 
 def line(text):
-    # Imported text is a quotation, never an image, HTML tag or live link.
-    text = " ".join(text.split())
-    return re.sub(r"([\\`*_[\]<>|~])", r"\\\1", text)
+    return _escaped(" ".join(text.split()))
 
 
 KINDS = {"memory": "随手记", "sample": "知识片段", "dialog": "完整对话"}
@@ -37,11 +41,26 @@ def source_link(node):
     return line(node.get("agent", "")) + (" · " + line(thread) if thread else "")
 
 
+def _quoted_selection(text):
+    # Keep LaTeX delimiters, backslashes and subscripts. Escape ordinary
+    # Markdown and never exempt embedded links, images or HTML from quoting.
+    parts = []
+    pos = 0
+    for start, end, tex, _ in math_spans(text):
+        if not tex or re.search(r"!\[|\]\s*[\[(]|\[\[|<[!/?a-zA-Z][^>]*>|\\(?:href|url|includegraphics)\b", tex):
+            continue
+        parts.append(_escaped(text[pos:start]))
+        parts.append(text[start:end])
+        pos = end
+    parts.append(_escaped(text[pos:]))
+    return "\n".join("> " + s for s in "".join(parts).splitlines())
+
+
 def excerpt_source(node, selection=""):
     if not node:
         return ""
     if selection.strip():
-        parts = ["## 摘录", "\n".join("> " + line(s) for s in selection.strip().splitlines())]
+        parts = ["## 摘录", _quoted_selection(selection.strip())]
     else:
         parts = []
         if node.get("quote"):

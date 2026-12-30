@@ -6,6 +6,7 @@ import unittest
 import itertools
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from attention import Store, read_records, register
@@ -34,6 +35,29 @@ class Storage(unittest.TestCase):
         self.assertEqual(board.edges, [("Researcher:find", "Writer:draft")])
         self.store.ingest([dict(self.demo[0], agent="Writer")])
         self.assertEqual(len(self.store.export(self.name)), 3)
+
+    def test_edge_label_history_and_export(self):
+        board, rev = self.store.load(self.name)
+        original = board.dump()
+        pair = board.edges[0]
+        self.assertNotIn("edge_labels", json.loads(original))
+        board.set_edge_label(pair, "  资料已齐，开始写作  ")
+        rev = self.store.save(self.name, board, rev)
+        self.store.step(self.name, rev, -1)
+        self.assertEqual(self.store.load(self.name)[0].dump(), original)
+        self.store.step(self.name, rev + 1, 1)
+        self.store.ingest(self.demo)
+        exported = self.store.export(self.name)
+        self.assertEqual(exported[1]["parents"][0]["label"], "资料已齐，开始写作")
+        other = Store(":memory:")
+        self.addCleanup(other.close)
+        other.ingest(reversed(exported))
+        self.assertEqual(other.load(self.name)[0].edge_labels, board.edge_labels)
+        board.set_edge_label(pair, "  ")
+        self.assertEqual(board.dump(), original)
+        exported[1]["parents"][0]["label"] = [1]
+        with self.assertRaises(ValueError):
+            other.ingest(exported)
 
     def test_transaction_rollback(self):
         with self.assertRaises(ValueError):
@@ -138,6 +162,33 @@ class Graph(unittest.TestCase):
             self.assertEqual(set(self.b.edges), base)
             self.assertEqual(len(self.b.graph().roots), 2)
 
+    def test_edge_labels_follow_raw_pairs(self):
+        b = Board(nodes={k: {"agent": "Test"} for k in "abcd"}, edges=[("a", "b"), ("a", "c")])
+        first, second = b.edges
+        b.set_edge_label(first, "原型")
+        b.set_edge_label(second, "验证")
+        b.merge("b", "c")
+        self.assertEqual(b.graph().edge_pairs[first], [first, second])
+        b.cut(first)
+        b = Board.load(b.dump())
+        b.restore()
+        before = b.dump()
+        with self.assertRaises(ValueError):
+            b.redirect(first, ("a", "d"))
+        self.assertEqual(b.dump(), before)
+        b.split("b")
+        self.assertEqual(b.edge_labels, {first: "原型", second: "验证"})
+        with self.assertRaises(ValueError):
+            b.redirect(first, second)
+        b.cut(second)
+        with self.assertRaises(ValueError):
+            b.redirect(first, second)
+        b.redirect(first, ("a", "d"))
+        b.restore()
+        self.assertEqual(b.edge_labels, {("a", "d"): "原型", second: "验证"})
+        with self.assertRaises(ValueError):
+            b.set_edge_label(first, "失效")
+
     def test_cross_links_and_cycles(self):
         b = self.b
         b.connect(self.c, self.d)
@@ -185,6 +236,74 @@ class Desktop(unittest.TestCase):
             ev = QMouseEvent(event, pos, button, Qt.LeftButton, Qt.NoModifier)
             self.app.sendEvent(self.v, ev)
             self.app.processEvents()
+
+    def test_edit_edge_during_sync(self):
+        w = self.w
+        pair = next(iter(self.v.paths))
+        point = self.v.paths[pair].pointAtPercent(0.5)
+        self.drag(point, point)
+        self.assertEqual(w.selected, pair)
+        add = w.action_layout.itemAt(0).widget()
+        self.assertEqual(add.accessibleName(), "添加说明")
+
+        def sync(*args, **kwargs):
+            self.s.ingest([dict(project=w.name, agent="Test", id="one", title="新增节点")])
+            return "验证 <方案> & 结果", True
+
+        with patch("attention.window.QInputDialog.getText", side_effect=sync):
+            add.click()
+        self.assertIn("Test:one", w.board.nodes)
+        self.assertIn("验证 <方案> & 结果", self.v.overview(pair))
+        self.assertEqual(w.selected, pair)
+        edit = w.action_layout.itemAt(0).widget()
+        self.assertEqual(edit.accessibleName(), "编辑说明")
+        rev = w.revision
+        with patch("attention.window.QInputDialog.getText", return_value=("", False)):
+            edit.click()
+        self.assertEqual(w.revision, rev)
+        with patch("attention.window.QInputDialog.getText", return_value=("", True)):
+            edit.click()
+        self.assertFalse(self.s.load(w.name)[0].edge_labels)
+        w.undo.click()
+        self.assertEqual(w.board.edge_labels[pair], "验证 <方案> & 结果")
+
+    def test_edit_one_of_two_bundled_edges(self):
+        from PyQt5.QtWidgets import QPushButton
+
+        w = self.w
+        w.operate("merge", (self.a, self.c))
+        w.operate("merge", (self.d, self.e))
+        key = (self.a, self.d)
+        first, second = self.v.g.edge_pairs[key]
+        w.select(key)
+        buttons = [
+            b for b in w.scroll.widget().findChildren(QPushButton)
+            if b.accessibleName() == "添加说明"
+        ]
+        self.assertEqual(len(buttons), 2)
+        with patch("attention.window.QInputDialog.getText", return_value=("只改第二条", True)):
+            buttons[1].click()
+        self.assertEqual(w.board.edge_labels, {second: "只改第二条"})
+        self.assertIn("只改第二条", self.v.overview(key))
+        w.operate("split", (self.d,))
+        w.operate("split", (self.a,))
+        self.assertNotIn("只改第二条", self.v.overview(first))
+        self.assertIn("只改第二条", self.v.overview(second))
+
+    def test_conflicting_edge_edit_keeps_newer_value(self):
+        w = self.w
+        pair = next(iter(self.v.paths))
+
+        def concurrent_edit(*args, **kwargs):
+            b, rev = self.s.load(w.name)
+            b.set_edge_label(pair, "其他窗口已保存")
+            self.s.save(w.name, b, rev)
+            return "旧窗口", True
+
+        with patch("attention.window.QInputDialog.getText", side_effect=concurrent_edit):
+            w.edit_edge(pair)
+        self.assertEqual(self.s.load(w.name)[0].edge_labels[pair], "其他窗口已保存")
+        self.assertEqual(w.board.edge_labels[pair], "其他窗口已保存")
 
     def test_drag_and_undo(self):
         from PyQt5.QtCore import QPointF

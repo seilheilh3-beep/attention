@@ -6,8 +6,114 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+import uuid
 
 from ..native import DSH, UUID, events, header, root, stream
+
+
+class _Handoff:
+    """One expiring, latest-click-wins handoff to the local desktop plugin."""
+
+    def __init__(self, home, **payload):
+        self.path = home / "attention-open.json"
+        self.ack = self.path.with_suffix(".ack")
+        self.token = uuid.uuid4().hex
+        self.expires = int(time.time() * 1000) + 20000
+        self.data = json.dumps(dict(**payload, token=self.token, expires=self.expires))
+        temp = self.path.with_suffix("." + self.token)
+        try:
+            with temp.open("x", encoding="ascii") as f:
+                f.write(self.data)
+            temp.replace(self.path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def receipt(self):
+        try:
+            return self.ack.read_text("ascii")
+        except (OSError, UnicodeError):
+            return ""
+
+    def close(self):
+        try:
+            if self.path.read_text("ascii") == self.data:
+                self.path.unlink()
+        except (OSError, UnicodeError):
+            pass
+        try:
+            if self.receipt().partition(":")[0] == self.token:
+                self.ack.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class Navigation(_Handoff):
+    def __init__(self, path, thread):
+        sessions = root(DSH).resolve(strict=True)
+        path = Path(path).resolve(strict=True)
+        if not (re.fullmatch("session-" + UUID, thread or "") and path.is_relative_to(sessions)
+                and path.parent.name == thread):
+            raise ValueError("非本机 DSH 会话")
+        with stream(path) as log:
+            first = log.readline()
+            if header(first)[:2] != (DSH, thread) or json.loads(first).get("origin") == "subagent":
+                raise ValueError("无法核对 DSH 主会话")
+        super().__init__(sessions.parent, sessionId=thread)
+
+    def status(self):
+        if self.receipt() == self.token:
+            return True
+        if time.time() * 1000 >= self.expires:
+            return False
+        return None
+
+
+class NewChat(_Handoff):
+    """DSH may reuse a blank draft. Only offer the ID its workspace actually opened."""
+
+    agent = DSH
+    one_off = False
+
+    def __init__(self, project):
+        self.project = project
+        self.thread = None
+        self.deadline = time.monotonic() + 600
+        super().__init__(root(DSH).parent.resolve(strict=True), action="new")
+
+    def expired(self):
+        if self.thread is None:
+            token, _, thread = self.receipt().partition(":")
+            if token == self.token and re.fullmatch("session-" + UUID, thread):
+                self.thread = thread
+                self.close()
+            elif time.time() * 1000 >= self.expires:
+                return True
+        return time.monotonic() >= self.deadline
+
+    def candidates(self):
+        if not self.thread:
+            return {}
+        sessions = root(DSH).resolve()
+        files = list(sessions.glob(f"*/{self.thread}/session.v4.jsonl*"))
+        if len(files) != 1 or files[0].suffix not in (".jsonl", ".zst", ".zstd"):
+            return {}
+        try:
+            path = files[0].resolve(strict=True)
+            if path.parent.name != self.thread or not path.is_relative_to(sessions):
+                return {}
+            with stream(path) as log:
+                first = log.readline()
+                info = json.loads(first)
+                if (header(first)[:2] == (DSH, self.thread) and info.get("origin") != "subagent"
+                        and not info.get("isSeeded")):
+                    return {self.thread: path}
+        except (OSError, ValueError, AttributeError, RuntimeError):
+            pass  # DSH can still be creating its log.
+        return {}
+
+    def matches(self, path, thread):
+        return self.candidates().get(thread) == path
 
 
 def _boundary(path, thread, turn):

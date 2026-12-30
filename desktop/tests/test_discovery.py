@@ -237,6 +237,107 @@ class ProjectDiscovery(unittest.TestCase):
         b.restore()
         self.assertEqual(b.graph().relations[middle, d], ["fork"])
 
+    def test_native_forks_follow_their_parent_across_worktrees_and_projects(self):
+        parent, path = self.log(content=history("a", "b"))
+        follow(self.store, "A", path)
+        follow(self.store, "B", path)
+        self.assertEqual(self.scanner.scan(self.store), [])
+        child, _ = self.log(
+            self.other, content=history("c"), forked_from_id=parent[2],
+            forked_from_ordinal_exclusive=4,
+        )
+        grandchild, _ = self.log(
+            self.other, content=history("d"), forked_from_id=child[2],
+            forked_from_ordinal_exclusive=4,
+        )
+        self.log(self.other)
+        self.log(self.other, forked_from_id=parent[2], thread_source="automation")
+        self.log(self.other, forked_from_id=parent[2], subagent_history_start_ordinal=1)
+        self.log(self.other, forked_from_id=parent[2], originator="Code Extension")
+        self.log(self.other, forked_from_id=str(uuid4()))
+        self.assertEqual(sync_all(self.store, self.scanner, project="A"), ({child: 1, grandchild: 1}, []))
+        self.assertEqual(len(sources(self.store, "B")), 1)
+        self.assertEqual(set(self.store.one_off_threads("A")), {child[2], grandchild[2]})
+        self.assertFalse(watches(self.store))
+        counts, errors = sync_all(self.store, self.scanner)
+        self.assertFalse(errors)
+        self.assertEqual(counts, {("B", CODEX, child[2]): 1, ("B", CODEX, grandchild[2]): 1})
+        for name in ("A", "B"):
+            board, _ = self.store.load(name)
+            a, b, c, d = board.nodes
+            self.assertEqual(board.edges, [(a, b), (a, c), (c, d)])
+            self.assertEqual(board.relation(a, c), "fork")
+        stop(self.store, child)
+        self.assertEqual(sync_all(self.store), ({}, []))
+        self.assertNotIn(child, sources(self.store))
+        self.assertIn(("B", CODEX, child[2]), sources(self.store))
+
+    def test_live_fork_before_first_reply_and_after_cancellation(self):
+        from attention.window import application, QApplication, MainWindow
+
+        self.app = app = QApplication.instance() or application()
+        parent, path = self.log(content=history("a", "b"))
+        follow(self.store, "A", path)
+        w = MainWindow(self.store)
+        self.addCleanup(w.close)
+        w.timer.stop()
+        w.show()
+        app.processEvents()
+
+        def poll():
+            w.refresh()
+            self.assertIsNotNone(w.poll)
+            self.assertTrue(w.poll.wait(10000))
+            for _ in range(3):
+                app.processEvents()
+
+        poll()
+        self.assertTrue(w.live_button.isHidden())
+        anchor = next(iter(w.board.nodes))
+        branch, q = self.log(
+            self.other, content=b"", forked_from_id=parent[2],
+            history_base=dict(thread_id=parent[2], end_ordinal_exclusive=4),
+        )
+        poll()
+        self.assertEqual(w.view.activity_labels, {anchor: "新分叉"})
+        self.assertIn(branch, w.links)
+        self.assertFalse(w.store.unread("A"))
+        with q.open("ab") as f:
+            f.write(lines(event("task_started", "c"), dict(type="response_item",
+                    payload=dict(type="message", role="user", content="查看这个分支"))))
+        poll()
+        self.assertEqual(w.view.activity_labels, {anchor: "分叉 · 思考中"})
+        self.assertIn("查看这个分支", w.live_button.text())
+        self.assertEqual(len(w.board.nodes), 2)
+        with patch("attention.window.QDesktopServices.openUrl", return_value=True) as opened:
+            w.open_live(branch)
+            self.assertEqual(opened.call_args.args[0].toString(), "codex://threads/" + branch[2])
+        with q.open("ab") as f:
+            f.write(lines(event("turn_aborted", "c")))
+        poll()
+        self.assertNotIn("思考中", w.live_button.text())
+        self.assertEqual(len(w.board.nodes), 2)
+        with q.open("ab") as f:
+            f.write(history("d"))
+        poll()
+        child = next(reversed(w.board.nodes))
+        self.assertEqual(w.view.fork_heads, {child})
+        self.assertIn((anchor, child), w.board.edges)
+        self.assertTrue(w.live_button.isHidden())
+        self.assertFalse(w.view.activity_labels)
+        with q.open("ab") as f:
+            f.write(question("e"))
+        poll()
+        self.assertEqual(w.view.activity_labels, {child: "思考中"})
+        with patch("attention.window.time.time", return_value=w.live_until + 1):
+            w.refresh(False)
+            self.assertEqual(w.view.activity_labels, {child: "待回复"})
+        with q.open("ab") as f:
+            f.write(answer("e"))
+        poll()
+        self.assertEqual(len(w.board.nodes), 4)
+        self.assertTrue(w.live_button.isHidden())
+
     def test_inherited_prefix_is_not_repeated_or_counted_as_unread(self):
         key, p = self.log(content=history("a", "b", "c"))
         follow(self.store, "A", p)
